@@ -1066,7 +1066,7 @@ const LoginPage = ({ onLogin, onReconfig }) => {
             <p className="text-white/80 leading-relaxed">منصة احترافية لإدارة عمليات الصيانة، التشطيب، المخزون، والمقايسات.</p>
             <div className="mt-6"><span className="live-indicator"><span className="live-dot"></span> متصل بقاعدة البيانات</span></div>
           </div>
-          <div className="text-white/60 text-sm">© 2026 Home Vacation • الإصدار 7.7</div>
+          <div className="text-white/60 text-sm">© 2026 Home Vacation • الإصدار 7.8</div>
         </div>
         <div className="p-8 lg:p-12 flex flex-col justify-center">
           <div className="lg:hidden mb-8"><HVLogo size="md"/></div>
@@ -1102,6 +1102,7 @@ const NAV_ITEMS_DEF = (alertsCount) => [
   { id:'kpi', label:'مؤشرات الأداء', icon:'chart', roles:['admin','admin_supervisor','ceo','accountant'] },
   { id:'reports', label:'التقارير', icon:'report', roles:['admin','admin_supervisor','ceo','accountant'] },
   { id:'audit', label:'سجل التدقيق', icon:'archive', roles:['admin_supervisor','ceo'] },
+  { id:'task_files', label:'الملفات', icon:'package', roles:['admin','admin_supervisor','ceo','accountant','employee'] },
   { id:'alerts', label:'التنبيهات', icon:'bell', roles:['admin','admin_supervisor','ceo','accountant'], badge:alertsCount },
   { id:'credentials', label:'بيانات الدخول', icon:'key', roles:['ceo'] },
   { id:'settings', label:'الإعدادات', icon:'settings', roles:['admin','admin_supervisor','ceo'] },
@@ -2565,6 +2566,183 @@ const AllTasksPage = ({ data, currentUser, onUpdateTask, onAddComment, onReloadA
 };
 
 // ==================== CREATE TASK (multi-assign + recurrence) ====================
+/* ---------------------------------------------------------------------
+   الملفات — a file (e.g. Solymar) groups a series of maintenance tasks.
+   The tasks stay ordinary hv_tasks (they still show in My Day and All
+   tasks); only this page groups them: progress to 100%, who did what and
+   how fast, and a board لم تبدأ ← جارية ← بانتظار المراجعة ← منجزة.
+   --------------------------------------------------------------------- */
+const fileTaskDone = (t) => !!(t.actual_completion_date || t.admin_revised_at || t.supervisor_revised_at);
+const fileTaskDoneAt = (t) => t.actual_completion_date || t.admin_revised_at || t.supervisor_revised_at || null;
+const fileTaskLane = (t) => {
+  if (fileTaskDone(t)) return 'done';
+  const st = getTaskStatus(t);
+  if (st === 'awaiting_admin' || st === 'awaiting_supervisor') return 'review';
+  if (st === 'pending') return 'todo';
+  return 'doing';
+};
+const FILE_LANES = [['todo', 'لم تبدأ', 'rgba(217,119,6,0.08)'], ['doing', 'جارية', 'rgba(27,138,168,0.08)'], ['review', 'بانتظار المراجعة', 'rgba(124,58,237,0.08)'], ['done', 'منجزة', 'rgba(22,163,74,0.10)']];
+const fileDaysBetween = (a, b) => Math.round((new Date(b) - new Date(a + (a.length === 10 ? 'T00:00:00' : ''))) / 86400000 * 10) / 10;
+const fmtDays = (d) => d == null ? '—' : d < 1 ? 'أقل من يوم' : d === 1 ? 'يوم' : d === 2 ? 'يومان' : (Math.round(d * 10) / 10) + ' يوم';
+
+const TaskFilesPage = ({ data, currentUser, onUpdateTask, onAddComment, onReloadAttachments, onDeleteTask, showToast, setCurrentPage, onSaveFile, onDeleteFile }) => {
+  const [fileId, setFileId] = useState(null);
+  const [openTask, setOpenTask] = useState(null);
+  const [form, setForm] = useState(null);         // { id, name, description }
+  const [addPick, setAddPick] = useState(false);  // attach an existing task
+  const canManage = ['admin', 'admin_supervisor', 'ceo', 'accountant'].includes(currentUser.role);
+  const canDeleteFile = ['admin_supervisor', 'ceo'].includes(currentUser.role);
+  const files = (data.taskFiles || []).filter((f) => f.status !== 'archived');
+  const tasksOf = (fid) => data.tasks.filter((t) => t.file_id === fid);
+  const statsOf = (fid) => { const ts = tasksOf(fid); const done = ts.filter(fileTaskDone).length; return { total: ts.length, done, pct: ts.length ? Math.round(100 * done / ts.length) : 0 }; };
+  const file = files.find((f) => f.id === fileId) || null;
+  const tasks = file ? tasksOf(file.id) : [];
+  const st = file ? statsOf(file.id) : null;
+  const lanes = { todo: [], doing: [], review: [], done: [] };
+  for (const t of sortTasksByPriority(tasks, currentUser)) lanes[fileTaskLane(t)].push(t);
+  lanes.done.sort((a, b) => String(fileTaskDoneAt(b) || '').localeCompare(String(fileTaskDoneAt(a) || '')));
+  /* who worked on the file: per assignee — done, open, average days from the task start to its completion, finished late */
+  const workers = (() => {
+    const m = {};
+    for (const t of tasks) for (const uid of getAssignedIds(t)) {
+      const w = m[uid] = m[uid] || { uid, done: 0, open: 0, days: [], late: 0 };
+      if (fileTaskDone(t)) { w.done++; const at = fileTaskDoneAt(t); const d = fileDaysBetween(getTaskStartDate(t), at); if (d != null && !isNaN(d)) w.days.push(Math.max(0, d)); if (getTaskEndDate(t) && at.slice(0, 10) > getTaskEndDate(t)) w.late++; }
+      else w.open++;
+    }
+    return Object.values(m).map((w) => ({ ...w, avg: w.days.length ? w.days.reduce((a, b) => a + b, 0) / w.days.length : null, total: w.days.reduce((a, b) => a + b, 0) }))
+      .sort((a, b) => b.done - a.done || (a.avg == null ? 1 : 0) - (b.avg == null ? 1 : 0) || (a.avg || 0) - (b.avg || 0));
+  })();
+  const userName = (uid) => { const u = data.users.find((x) => x.id === uid); return u ? u.name : '—'; };
+  const saveFile = async () => {
+    if (!form.name.trim()) return showToast('اكتب اسم الملف', 'error');
+    const saved = await onSaveFile(form);
+    if (saved) { setForm(null); setFileId(saved.id); }
+  };
+  const newTaskInFile = () => { window.__hvFilePreset = file.id; setCurrentPage('create_task'); };
+  const detach = async (t) => { if (!window.confirm('إخراج هذه المهمة من الملف؟ تبقى المهمة نفسها في القوائم.')) return; await onUpdateTask(t.id, { file_id: null }); };
+  const attach = async (t) => { await onUpdateTask(t.id, { file_id: file.id }); setAddPick(false); };
+  const looseTasks = file ? data.tasks.filter((t) => !t.file_id && !fileTaskDone(t)) : [];
+  const card = (t) => (
+    <div key={t.id} className="relative">
+      <TaskCard task={t} taskType={data.taskTypes.find((x) => x.id === t.task_type_id)} locationSummary={getLocationSummary(t, data.properties, data.stores)}
+        assignees={getAssignedIds(t).map((id) => data.users.find((u) => u.id === id)).filter(Boolean)} currentUser={currentUser} onOpen={setOpenTask}
+        attachmentCount={data.attachments.filter((a) => a.task_id === t.id).length} commentCount={data.comments.filter((c) => c.task_id === t.id).length} />
+      {fileTaskDone(t) && <div className="text-[11px] px-1 -mt-1 mb-2" style={{ color: 'var(--hv-success)' }}>✓ {fmtDays(fileDaysBetween(getTaskStartDate(t), fileTaskDoneAt(t)))} من البداية حتى الإنجاز{getTaskEndDate(t) && fileTaskDoneAt(t).slice(0, 10) > getTaskEndDate(t) ? ' · متأخرة' : ''}</div>}
+      {canManage && !fileTaskDone(t) && <button className="text-[11px] px-1 -mt-1 mb-2" style={{ color: 'var(--hv-muted)' }} onClick={() => detach(t)}>↩ إخراج من الملف</button>}
+    </div>
+  );
+
+  return (
+    <div className="max-w-6xl mx-auto">
+      <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
+        <h1 className="text-2xl font-bold" style={{ color: 'var(--hv-ink)' }}>📁 الملفات</h1>
+        {canManage && <button className="btn-primary px-4 py-2 rounded-xl text-sm font-bold" onClick={() => setForm({ id: null, name: '', description: '' })}>+ ملف جديد</button>}
+      </div>
+      <div className="text-xs mb-3" style={{ color: 'var(--hv-muted)' }}>الملف يجمع سلسلة مهام لعمل واحد (مثل Solymar). المهام نفسها تظهر أيضاً في «يومي» و«كل المهام»؛ هنا فقط تراها مجمّعة مع نسبة الإنجاز ومن عمل عليها وبأي سرعة.</div>
+
+      {/* the files */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 mb-5" data-tour="files-list">
+        {files.length === 0 && <div className="col-span-full bg-white rounded-2xl p-6 card-shadow text-center text-sm" style={{ color: 'var(--hv-muted)' }}>لا توجد ملفات بعد{canManage ? ' — اضغط «ملف جديد»' : ''}.</div>}
+        {files.map((f) => { const s = statsOf(f.id); const on = f.id === fileId; return (
+          <button key={f.id} onClick={() => setFileId(on ? null : f.id)} className="text-right bg-white rounded-2xl p-4 card-shadow border-2" style={{ borderColor: on ? 'var(--hv-primary)' : 'transparent' }}>
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-bold" style={{ color: 'var(--hv-ink)' }}>{f.status === 'complete' ? '✅' : '📁'} {f.name}</div>
+              <div className="text-lg font-bold" style={{ color: s.pct >= 100 ? 'var(--hv-success)' : 'var(--hv-primary)' }}>{s.pct}%</div>
+            </div>
+            <div className="h-2 rounded-full mt-2 overflow-hidden" style={{ background: 'var(--hv-line)' }}><div className="h-full rounded-full" style={{ width: s.pct + '%', background: s.pct >= 100 ? 'var(--hv-success)' : 'var(--hv-primary)' }} /></div>
+            <div className="text-xs mt-1.5" style={{ color: 'var(--hv-muted)' }}>{s.done} / {s.total} منجزة{f.description ? ' · ' + f.description : ''}</div>
+          </button>
+        ); })}
+      </div>
+
+      {file && st && (
+        <div className="bg-white rounded-2xl p-4 card-shadow mb-5" data-tour="file-card">
+          <div className="flex items-start justify-between gap-2 flex-wrap">
+            <div>
+              <div className="text-xl font-bold" style={{ color: 'var(--hv-ink)' }}>{file.status === 'complete' ? '✅' : '📁'} {file.name}</div>
+              {file.description && <div className="text-sm mt-1" style={{ color: 'var(--hv-muted)' }}>{file.description}</div>}
+              <div className="text-xs mt-1" style={{ color: 'var(--hv-muted)' }}>{st.done} / {st.total} منجزة · {lanes.todo.length} لم تبدأ · {lanes.doing.length} جارية · {lanes.review.length} بانتظار المراجعة{file.status === 'complete' && file.completed_at ? ' · اكتمل في ' + new Date(file.completed_at).toLocaleDateString('ar-EG') : ''}{file.created_by_name ? ' · أنشأه ' + file.created_by_name : ''}</div>
+            </div>
+            {canManage && (
+              <div className="flex gap-2 flex-wrap">
+                <button className="btn-primary px-3 py-1.5 rounded-xl text-sm font-bold" onClick={newTaskInFile}>+ مهمة جديدة في الملف</button>
+                <button className="px-3 py-1.5 rounded-xl text-sm font-bold border" style={{ borderColor: 'var(--hv-line)' }} onClick={() => setAddPick(true)}>＋ ضم مهمة موجودة</button>
+                <button className="px-3 py-1.5 rounded-xl text-sm font-bold border" style={{ borderColor: 'var(--hv-line)' }} onClick={() => setForm({ id: file.id, name: file.name, description: file.description || '' })}>✎ تعديل</button>
+                {canDeleteFile && <button className="px-3 py-1.5 rounded-xl text-sm font-bold" style={{ color: 'var(--hv-danger)' }} onClick={async () => { if (window.confirm('حذف الملف «' + file.name + '»؟ تبقى مهامه في القوائم بدون ملف.')) { await onDeleteFile(file.id); setFileId(null); } }}>حذف الملف</button>}
+              </div>
+            )}
+          </div>
+          <div className="flex items-center gap-3 mt-3">
+            <div className="h-3 flex-1 rounded-full overflow-hidden" style={{ background: 'var(--hv-line)' }}><div className="h-full rounded-full transition-all" style={{ width: st.pct + '%', background: st.pct >= 100 ? 'var(--hv-success)' : 'var(--hv-primary)' }} /></div>
+            <div className="text-2xl font-bold" style={{ color: st.pct >= 100 ? 'var(--hv-success)' : 'var(--hv-ink)' }}>{st.pct}%</div>
+          </div>
+          {workers.length > 0 && (
+            <div className="overflow-x-auto mt-4">
+              <table className="w-full text-sm" style={{ minWidth: 520 }}>
+                <thead><tr>{['الموظف', 'منجزة', 'مفتوحة', 'متوسط المدة للمهمة', 'إجمالي الأيام', 'أُنجزت متأخرة'].map((h, i) => <th key={i} className="text-right text-xs font-bold pb-2" style={{ color: 'var(--hv-muted)' }}>{h}</th>)}</tr></thead>
+                <tbody>
+                  {workers.map((w, i) => (
+                    <tr key={w.uid} style={{ borderTop: '1px solid var(--hv-line)' }}>
+                      <td className="py-1.5 font-bold" style={{ color: 'var(--hv-ink)' }}>{i === 0 && w.done > 0 ? '🥇 ' : ''}{userName(w.uid)}</td>
+                      <td className="font-bold" style={{ color: 'var(--hv-success)' }}>{w.done || '·'}</td>
+                      <td>{w.open || '·'}</td>
+                      <td className="font-bold">{w.avg == null ? '·' : fmtDays(w.avg)}</td>
+                      <td>{w.done ? fmtDays(w.total) : '·'}</td>
+                      <td style={{ color: w.late ? 'var(--hv-danger)' : 'var(--hv-muted)' }}>{w.late || '·'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {file && (
+        <div className="flex gap-3 overflow-x-auto pb-2" data-tour="file-board">
+          {FILE_LANES.map(([k, label, bg]) => (
+            <div key={k} className="rounded-2xl p-2 flex-1" style={{ minWidth: 260, background: bg }}>
+              <div className="flex items-center justify-between px-1 mb-2 text-xs font-bold" style={{ color: 'var(--hv-ink)' }}><span>{label}</span><span className="px-2 py-0.5 rounded-full bg-white/80">{lanes[k].length}</span></div>
+              {lanes[k].length === 0 ? <div className="text-center text-xs py-4" style={{ color: 'var(--hv-muted)' }}>—</div> : lanes[k].map(card)}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {openTask && <TaskDetailModal task={data.tasks.find((x) => x.id === openTask.id) || openTask} taskType={data.taskTypes.find((t) => t.id === openTask.task_type_id)}
+        properties={data.properties} stores={data.stores} allUsers={data.users} attachments={data.attachments} comments={data.comments}
+        currentUser={currentUser} onClose={() => setOpenTask(null)} onUpdate={onUpdateTask} onAddComment={onAddComment} onReloadAttachments={onReloadAttachments} onDelete={onDeleteTask} showToast={showToast} />}
+
+      {form && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: 'rgba(0,0,0,0.45)' }} onClick={() => setForm(null)}>
+          <div className="bg-white rounded-2xl p-5 w-full max-w-md card-shadow" onClick={(e) => e.stopPropagation()}>
+            <div className="text-lg font-bold mb-3" style={{ color: 'var(--hv-ink)' }}>{form.id ? '✎ تعديل الملف' : '📁 ملف جديد'}</div>
+            <label className="block text-sm font-bold mb-1">اسم الملف *</label>
+            <input className="w-full rounded-xl border px-3 py-2 mb-3" style={{ borderColor: 'var(--hv-line)' }} value={form.name} placeholder="مثلاً: Solymar" onChange={(e) => setForm({ ...form, name: e.target.value })} />
+            <label className="block text-sm font-bold mb-1">وصف (اختياري)</label>
+            <textarea className="w-full rounded-xl border px-3 py-2 mb-3" rows={2} style={{ borderColor: 'var(--hv-line)' }} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />
+            <div className="flex gap-2"><button className="btn-primary flex-1 py-2 rounded-xl font-bold" onClick={saveFile}>حفظ</button><button className="flex-1 py-2 rounded-xl font-bold border" style={{ borderColor: 'var(--hv-line)' }} onClick={() => setForm(null)}>إلغاء</button></div>
+          </div>
+        </div>
+      )}
+
+      {addPick && file && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: 'rgba(0,0,0,0.45)' }} onClick={() => setAddPick(false)}>
+          <div className="bg-white rounded-2xl p-5 w-full max-w-lg card-shadow max-h-[80vh] overflow-auto" onClick={(e) => e.stopPropagation()}>
+            <div className="text-lg font-bold mb-3" style={{ color: 'var(--hv-ink)' }}>ضم مهمة موجودة إلى «{file.name}»</div>
+            {looseTasks.length === 0 ? <div className="text-sm" style={{ color: 'var(--hv-muted)' }}>لا توجد مهام مفتوحة خارج الملفات.</div> : looseTasks.map((t) => { const tt = data.taskTypes.find((x) => x.id === t.task_type_id); return (
+              <button key={t.id} className="w-full text-right py-2 px-2 rounded-xl hover:bg-slate-50" onClick={() => attach(t)}>
+                <div className="text-sm font-bold" style={{ color: 'var(--hv-ink)' }}>{getTaskCode(t)} · {tt ? tt.title : ''}</div>
+                <div className="text-xs" style={{ color: 'var(--hv-muted)' }}>{getLocationSummary(t, data.properties, data.stores)} · {getAssignedIds(t).map(userName).join('، ')} · {getTaskStartDate(t)}</div>
+              </button>
+            ); })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 const CreateTaskPage = ({ data, currentUser, onCreateTask, setCurrentPage, showToast, onAddTaskType, onAddProperty, onAddStore }) => {
   const [taskTypeId, setTaskTypeId] = useState('');
   const [locationType, setLocationType] = useState('unit_only');
@@ -2576,6 +2754,7 @@ const CreateTaskPage = ({ data, currentUser, onCreateTask, setCurrentPage, showT
   const [startDate, setStartDate] = useState(new Date().toISOString().split('T')[0]);
   const [endDate, setEndDate] = useState(new Date().toISOString().split('T')[0]);
   const [adminNotes, setAdminNotes] = useState('');
+  const [fileId, setFileId] = useState(() => { const p = window.__hvFilePreset; window.__hvFilePreset = null; return p ? String(p) : ''; });   // الملف
   const [selectedSubtasks, setSelectedSubtasks] = useState([]); // which subtasks apply to this task
   const [customSubtaskText, setCustomSubtaskText] = useState('');
   const [enableRecurrence, setEnableRecurrence] = useState(false);
@@ -2626,11 +2805,12 @@ const CreateTaskPage = ({ data, currentUser, onCreateTask, setCurrentPage, showT
       destination_store: lc.needsDest ? parseInt(destinationStore) : null,
       checked_subtasks: [], employee_progress: {}, final_revision_by_employee: false, employee_notes: '', extra_work: '',
       custom_subtasks: selectedSubtasks,
+      file_id: fileId ? parseInt(fileId) : null,
       audit_trail: [{action:`إنشاء المهمة ${isRange?`(${startDate} → ${finalEndDate})`:''} مع ${selectedSubtasks.length} بنود`,by:currentUser.name,timestamp:new Date().toISOString()}],
       recurrence_config: enableRecurrence ? { interval_days: recurrenceDays, repeat_mode: recurrenceMode, occurrences_left: recurrenceMode==='once'?1:999 } : null
     });
     setCreating(false);
-    if (ok) { showToast('تم إنشاء المهمة'); setCurrentPage('all_tasks'); }
+    if (ok) { showToast('تم إنشاء المهمة'); setCurrentPage(fileId ? 'task_files' : 'all_tasks'); }
   };
   
   return (
@@ -2705,6 +2885,15 @@ const CreateTaskPage = ({ data, currentUser, onCreateTask, setCurrentPage, showT
           {assignedToMulti.length > 0 && <div className="text-xs mt-2" style={{color:'var(--hv-success)'}}>✓ {assignedToMulti.length} مختار</div>}
         </div>
         
+        {(data.taskFiles || []).filter(f => f.status !== 'archived').length > 0 && (
+          <div data-tour="ct-file">
+            <label className="block text-sm font-bold mb-2">الملف <span className="text-xs font-normal" style={{color:'var(--hv-muted)'}}>(اختياري — يجمع سلسلة مهام مثل Solymar)</span></label>
+            <select className="w-full rounded-xl border px-3 py-2" style={{borderColor:'var(--hv-line)'}} value={fileId} onChange={e => setFileId(e.target.value)}>
+              <option value="">بدون ملف (مهمة عامة)</option>
+              {(data.taskFiles || []).filter(f => f.status !== 'archived').map(f => <option key={f.id} value={f.id}>{f.status === 'complete' ? '✅ ' : '📁 '}{f.name}</option>)}
+            </select>
+          </div>
+        )}
         <div data-tour="ct-dates" className="p-4 rounded-xl border" style={{borderColor:'var(--hv-line)',background:isRange?'rgba(27,138,168,0.04)':'#fff'}}>
           <label className="flex items-center gap-2 cursor-pointer mb-3">
             <input type="checkbox" checked={isRange} onChange={e=>{setIsRange(e.target.checked); if(!e.target.checked) setEndDate(startDate);}}/>
@@ -4373,6 +4562,12 @@ const HV_TOUR_STEPS = [
     ar:[`مهامي (سابقة وقادمة)`, `هنا يرى الموظف كل مهامه مجمعة حسب اليوم. شريط الأيام يعرض الأربعة عشر يوماً القادمة وعدد المهام في كل يوم؛ اضغط على يوم لعرض مهامه فقط، واختر «الكل (سابقة + قادمة)» لعرض المهام السابقة أيضاً.`] },
 
   /* ---------- Task lists ---------- */
+  { c:'lists', page:'task_files', target:'files-list',
+    en:[`Files of tasks`, `A file (e.g. Solymar) groups a series of tasks for one job. Each file shows how far it is (done ÷ all, up to 100%). The tasks themselves are ordinary tasks — they still appear in My Day and All tasks; here they are grouped. Tap a file to open it.`],
+    ar:[`ملفات المهام`, `الملف (مثل Solymar) يجمع سلسلة مهام لعمل واحد، ويوضح كل ملف نسبة إنجازه (المنجزة ÷ الكل حتى 100%). المهام نفسها مهام عادية تظهر أيضاً في «يومي» و«كل المهام»؛ هنا فقط تراها مجمّعة. اضغط على ملف لفتحه.`] },
+  { c:'lists', page:'task_files', target:'file-card',
+    en:[`Inside a file`, `The progress bar, who worked on it (tasks done, open, average days from start to completion, finished late — fastest first), and the board: Not started → In progress → Awaiting review → Done. Admins add a new task straight into the file, attach an existing task, or take a task out; a file is complete when every task is done.`],
+    ar:[`داخل الملف`, `شريط الإنجاز، ومن عمل على الملف (مهام منجزة، مفتوحة، متوسط الأيام من البداية حتى الإنجاز، أُنجزت متأخرة — الأسرع أولاً)، ثم اللوحة: لم تبدأ ← جارية ← بانتظار المراجعة ← منجزة. يضيف المسؤولون مهمة جديدة داخل الملف أو يضمّون مهمة موجودة أو يخرجون مهمة منه، ويكتمل الملف عندما تُنجز كل مهامه.`] },
   { c:'lists', page:'all_tasks', target:'task-filters',
     en:[`All tasks`, `Every task in the company. Search by task code (e.g. T-0218, also used in WhatsApp messages), task type or unit/store name, filter by status, person and date range; "Clear filters" resets the view.`],
     ar:[`جميع المهام`, `كل مهام الشركة في مكان واحد. ابحث بكود المهمة (مثل T-0218 وهو نفس الكود في رسائل الواتساب) أو بنوع المهمة أو اسم الوحدة أو المخزن، وفلتر بالحالة والشخص والفترة، وزر «مسح الفلاتر» يعيد العرض كاملاً.`] },
@@ -4568,7 +4763,7 @@ const App = () => {
   }, [needsConfig]);
   const logout = () => { supabaseClient.auth.signOut(); setCurrentUser(null); setCurrentPage('my_day'); };
   const [loading, setLoading] = useState(false);
-  const [data, setData] = useState({ users:[], tasks:[], taskTypes:[], properties:[], stores:[], invoices:[], attachments:[], comments:[], meetings:[] });
+  const [data, setData] = useState({ users:[], tasks:[], taskTypes:[], properties:[], stores:[], invoices:[], attachments:[], comments:[], meetings:[], taskFiles:[] });
   const [toasts, setToasts] = useState([]);
   
   // Keep the logged-in user's permissions fresh (e.g. CEO toggles reschedule access mid-session)
@@ -4591,7 +4786,7 @@ const App = () => {
     if (!supabaseClient) return;
     setLoading(true);
     try {
-      const [users, tasks, taskTypes, properties, stores, invoices, attachments, comments, meetings] = await Promise.all([
+      const [users, tasks, taskTypes, properties, stores, invoices, attachments, comments, meetings, taskFiles] = await Promise.all([
         supabaseClient.from('hv_users').select('*').order('id'),
         supabaseClient.from('hv_tasks').select('*').order('task_date',{ascending:false}),
         supabaseClient.from('hv_task_types').select('*').order('id'),
@@ -4601,11 +4796,12 @@ const App = () => {
         supabaseClient.from('hv_attachments').select('*').order('created_at',{ascending:false}),
         supabaseClient.from('hv_comments').select('*').order('created_at',{ascending:false}),
         supabaseClient.from('hv_meetings').select('*').order('meeting_date',{ascending:false}),
+        supabaseClient.from('hv_task_files').select('*').order('created_at',{ascending:false}),
       ]);
       setData({
         users: users.data||[], tasks: tasks.data||[], taskTypes: taskTypes.data||[],
         properties: properties.data||[], stores: stores.data||[], invoices: invoices.data||[],
-        attachments: attachments.data||[], comments: comments.data||[], meetings: meetings.data||[]
+        attachments: attachments.data||[], comments: comments.data||[], meetings: meetings.data||[], taskFiles: taskFiles.data||[]
       });
     } catch (e) { showToast('فشل التحميل: '+e.message, 'error'); }
     setLoading(false);
@@ -4647,6 +4843,10 @@ const App = () => {
         .on('postgres_changes', { event:'*', schema:'public', table:'hv_comments' }, async ()=>{
           const { data: c } = await supabaseClient.from('hv_comments').select('*').order('created_at',{ascending:false});
           setData(prev => ({...prev, comments: c||[]}));
+        })
+        .on('postgres_changes', { event:'*', schema:'public', table:'hv_task_files' }, async ()=>{
+          const { data: f } = await supabaseClient.from('hv_task_files').select('*').order('created_at',{ascending:false});
+          setData(prev => ({...prev, taskFiles: f||[]}));
         })
         .on('postgres_changes', { event:'*', schema:'public', table:'hv_meetings' }, async ()=>{
           const { data: m } = await supabaseClient.from('hv_meetings').select('*').order('meeting_date',{ascending:false});
@@ -4716,6 +4916,20 @@ const App = () => {
     return true;
   };
   
+  const saveTaskFile = async (f) => {
+    const body = { name: f.name.trim(), description: (f.description || '').trim() || null, updated_at: new Date().toISOString() };
+    const q = f.id ? supabaseClient.from('hv_task_files').update(body).eq('id', f.id) : supabaseClient.from('hv_task_files').insert({ ...body, created_by: currentUser.id, created_by_name: currentUser.name });
+    const { data: row, error } = await q.select().single();
+    if (error) { showToast('فشل: '+error.message, 'error'); return null; }
+    setData(prev => ({...prev, taskFiles: f.id ? prev.taskFiles.map(x => x.id === row.id ? row : x) : [row, ...prev.taskFiles]}));
+    showToast('تم الحفظ'); return row;
+  };
+  const deleteTaskFile = async (id) => {
+    const { error } = await supabaseClient.from('hv_task_files').delete().eq('id', id);
+    if (error) { showToast('فشل: '+error.message, 'error'); return false; }
+    setData(prev => ({...prev, taskFiles: prev.taskFiles.filter(x => x.id !== id), tasks: prev.tasks.map(t => t.file_id === id ? { ...t, file_id: null } : t)}));
+    showToast('تم حذف الملف'); return true;
+  };
   const deleteTask = async (id) => {
     const { error } = await supabaseClient.from('hv_tasks').delete().eq('id', id);
     if (error) { showToast('فشل: '+error.message, 'error'); return false; }
@@ -4880,6 +5094,7 @@ const App = () => {
       case 'team_tasks': return <AllTasksPage {...props} mode="team"/>;
       case 'weekly_planner': return <WeeklyPlannerPage {...props}/>;
       case 'all_tasks': return <AllTasksPage {...props} mode="all"/>;
+      case 'task_files': return <TaskFilesPage {...props} onSaveFile={saveTaskFile} onDeleteFile={deleteTaskFile}/>;
       case 'create_task': return <CreateTaskPage data={data} currentUser={currentUser} onCreateTask={createTask} setCurrentPage={setCurrentPage} showToast={showToast} onAddTaskType={addTaskTypeReturn} onAddProperty={addPropertyReturn} onAddStore={addStoreReturn}/>;
       case 'meetings': return <MeetingsPage data={data} currentUser={currentUser} onSaveMeeting={saveMeeting} onUpdateMeeting={updateMeeting} onDeleteMeeting={deleteMeeting} showToast={showToast}/>;
       case 'invoices': return <InvoicesPage data={data} currentUser={currentUser} onSaveInvoice={saveInvoice} onDeleteInvoice={deleteInvoice} showToast={showToast}/>;
