@@ -1066,7 +1066,7 @@ const LoginPage = ({ onLogin, onReconfig }) => {
             <p className="text-white/80 leading-relaxed">منصة احترافية لإدارة عمليات الصيانة، التشطيب، المخزون، والمقايسات.</p>
             <div className="mt-6"><span className="live-indicator"><span className="live-dot"></span> متصل بقاعدة البيانات</span></div>
           </div>
-          <div className="text-white/60 text-sm">© 2026 Home Vacation • الإصدار 7.8</div>
+          <div className="text-white/60 text-sm">© 2026 Home Vacation • الإصدار 7.9</div>
         </div>
         <div className="p-8 lg:p-12 flex flex-col justify-center">
           <div className="lg:hidden mb-8"><HVLogo size="md"/></div>
@@ -1089,10 +1089,10 @@ const LoginPage = ({ onLogin, onReconfig }) => {
   );
 };
 
-const NAV_ITEMS_DEF = (alertsCount) => [
+const NAV_ITEMS_DEF = (alertsCount, myOpenCount) => [   // myOpenCount = my tasks not yet completed (red number on 'مهامي')
   { id:'my_day', label:'يومي', icon:'calendar', roles:['employee','admin','admin_supervisor','ceo','accountant'] },
-  { id:'upcoming', label:'مهامي (سابقة وقادمة)', icon:'calendarDays', roles:['employee'] },
-  { id:'my_tasks', label:'مهامي', icon:'user', roles:['admin','admin_supervisor','ceo','accountant'] },
+  { id:'upcoming', label:'مهامي (سابقة وقادمة)', icon:'calendarDays', roles:['employee'], badge:myOpenCount },
+  { id:'my_tasks', label:'مهامي', icon:'user', roles:['admin','admin_supervisor','ceo','accountant'], badge:myOpenCount },
   { id:'team_tasks', label:'مهام الفريق', icon:'users', roles:['admin','admin_supervisor','ceo','accountant'] },
   { id:'weekly_planner', label:'مخطط الأسبوع', icon:'calendarWeek', roles:['admin','admin_supervisor','ceo','accountant'] },
   { id:'all_tasks', label:'جميع المهام', icon:'tasks', roles:['admin','admin_supervisor','ceo','accountant'] },
@@ -1161,8 +1161,8 @@ const OtherSystems = ({ uid }) => {
   );
 };
 
-const Sidebar = ({ user, currentPage, setCurrentPage, onLogout, alertsCount, onReconfig }) => {
-  const visible = NAV_ITEMS_DEF(alertsCount).filter(i => i.roles.includes(user.role));
+const Sidebar = ({ user, currentPage, setCurrentPage, onLogout, alertsCount, myOpenCount, onReconfig }) => {
+  const visible = NAV_ITEMS_DEF(alertsCount, myOpenCount).filter(i => i.roles.includes(user.role));
   const rb = ROLE_BADGES[user.role];
   return (
     <aside className="desktop-sidebar w-72 h-screen sticky top-0 flex flex-col p-5 border-l overflow-y-auto" style={{background:'#fff',borderColor:'var(--hv-line)'}}>
@@ -1194,8 +1194,8 @@ const Sidebar = ({ user, currentPage, setCurrentPage, onLogout, alertsCount, onR
 };
 
 // ==================== MOBILE HEADER + DRAWER ====================
-const MobileHeader = ({ user, currentPage, onMenuClick, alertsCount }) => {
-  const visible = NAV_ITEMS_DEF(alertsCount).filter(i => i.roles.includes(user.role));
+const MobileHeader = ({ user, currentPage, onMenuClick, alertsCount, myOpenCount }) => {
+  const visible = NAV_ITEMS_DEF(alertsCount, myOpenCount).filter(i => i.roles.includes(user.role));
   const current = visible.find(i => i.id === currentPage);
   return (
     <div className="mobile-header">
@@ -1208,8 +1208,8 @@ const MobileHeader = ({ user, currentPage, onMenuClick, alertsCount }) => {
   );
 };
 
-const MobileDrawer = ({ user, currentPage, setCurrentPage, onLogout, alertsCount, open, onClose, onReconfig }) => {
-  const visible = NAV_ITEMS_DEF(alertsCount).filter(i => i.roles.includes(user.role));
+const MobileDrawer = ({ user, currentPage, setCurrentPage, onLogout, alertsCount, myOpenCount, open, onClose, onReconfig }) => {
+  const visible = NAV_ITEMS_DEF(alertsCount, myOpenCount).filter(i => i.roles.includes(user.role));
   const rb = ROLE_BADGES[user.role];
   return (
     <>
@@ -3003,14 +3003,16 @@ const CreateTaskPage = ({ data, currentUser, onCreateTask, setCurrentPage, showT
 };
 
 // ==================== INVOICES (مقايسة with discount + preliminary/final + comparison) ====================
-const InvoiceFormModal = ({ invoice, properties, allInvoices, currentUser, onClose, onSave, showToast }) => {
-  const [form, setForm] = useState(invoice ? {...invoice} : {
+const InvoiceFormModal = ({ invoice, properties, allInvoices, contacts, onSaveContact, currentUser, onClose, onSave, showToast }) => {
+  const [form, setForm] = useState(invoice ? {...invoice, client_extra: invoice.client_extra || {}} : {
     invoice_number: 'INV-' + Date.now().toString().slice(-6),
     property_id: '',
     invoice_version: 'preliminary',
     parent_invoice_id: null,
     client_name: '',
     client_phone: '',
+    client_contact_id: null,                                   // the saved person this مقايسة was filled from
+    client_extra: {},                                          // phone2 / address / id_number / notes of that person
     description: '',
     items: [{ description:'', quantity:1, unit_price:0, total:0 }],
     discount_amount: 0,
@@ -3019,7 +3021,30 @@ const InvoiceFormModal = ({ invoice, properties, allInvoices, currentUser, onClo
     status: 'draft',
   });
   const [saving, setSaving] = useState(false);
-  
+  const [savingContact, setSavingContact] = useState(false);
+  const [showExtra, setShowExtra] = useState(!!(invoice && invoice.client_extra && Object.values(invoice.client_extra).some(Boolean)));
+  const extra = form.client_extra || {};
+  const setExtra = (k, v) => setForm({...form, client_extra: {...extra, [k]: v}});
+  // Pick a saved person: his name, phone and the extra details fill in at once
+  const pickContact = (idStr) => {
+    if (!idStr) { setForm({...form, client_contact_id: null}); return; }
+    const c = (contacts||[]).find(x => String(x.id) === String(idStr));
+    if (!c) return;
+    setForm({...form, client_contact_id: c.id, client_name: c.name || '', client_phone: c.phone || '',
+      client_extra: { phone2: c.phone2 || '', address: c.address || '', id_number: c.id_number || '', notes: c.notes || '' }});
+    if (c.phone2 || c.address || c.id_number || c.notes) setShowExtra(true);
+  };
+  // Save the person's data so next time he is chosen from the list (updates him when he was picked from the list)
+  const saveContact = async () => {
+    if (!form.client_name) { showToast('اكتب اسم الشخص أولاً','error'); return; }
+    if (!onSaveContact) return;
+    setSavingContact(true);
+    const row = await onSaveContact({ id: form.client_contact_id || null, name: form.client_name, phone: form.client_phone || null,
+      phone2: extra.phone2 || null, address: extra.address || null, id_number: extra.id_number || null, notes: extra.notes || null });
+    setSavingContact(false);
+    if (row) { setForm(f => ({...f, client_contact_id: row.id})); showToast('تم حفظ بيانات الشخص — سيظهر في القائمة المرة القادمة'); }
+  };
+
   const updateItem = (idx, field, value) => {
     const items = [...form.items];
     items[idx] = {...items[idx], [field]: value};
@@ -3097,6 +3122,13 @@ const InvoiceFormModal = ({ invoice, properties, allInvoices, currentUser, onClo
                 {preliminaryParents.length===0 && <div className="text-xs mt-1" style={{color:'var(--hv-danger)'}}>لا توجد مقايسات مبدئية معتمدة من جميع المستويات</div>}
               </div>
             )}
+            <div className="md:col-span-2" data-tour="inv-contact">
+              <label className="block text-xs font-bold mb-1">شخص محفوظ (اختر لتعبئة بياناته تلقائياً)</label>
+              <select value={form.client_contact_id || ''} onChange={e=>pickContact(e.target.value)} className="input-field">
+                <option value="">— شخص جديد / كتابة يدوية —</option>
+                {(contacts||[]).map(c => <option key={c.id} value={c.id}>{c.name}{c.phone ? ' — ' + c.phone : ''}</option>)}
+              </select>
+            </div>
             <div>
               <label className="block text-xs font-bold mb-1">اسم العميل *</label>
               <input value={form.client_name} onChange={e=>setForm({...form,client_name:e.target.value})} className="input-field"/>
@@ -3104,6 +3136,28 @@ const InvoiceFormModal = ({ invoice, properties, allInvoices, currentUser, onClo
             <div>
               <label className="block text-xs font-bold mb-1">رقم الهاتف</label>
               <input value={form.client_phone} onChange={e=>setForm({...form,client_phone:e.target.value})} className="input-field" dir="ltr"/>
+            </div>
+            {showExtra && <>
+              <div>
+                <label className="block text-xs font-bold mb-1">هاتف آخر</label>
+                <input value={extra.phone2||''} onChange={e=>setExtra('phone2', e.target.value)} className="input-field" dir="ltr"/>
+              </div>
+              <div>
+                <label className="block text-xs font-bold mb-1">رقم البطاقة</label>
+                <input value={extra.id_number||''} onChange={e=>setExtra('id_number', e.target.value)} className="input-field" dir="ltr"/>
+              </div>
+              <div>
+                <label className="block text-xs font-bold mb-1">العنوان</label>
+                <input value={extra.address||''} onChange={e=>setExtra('address', e.target.value)} className="input-field"/>
+              </div>
+              <div>
+                <label className="block text-xs font-bold mb-1">ملاحظات عن الشخص</label>
+                <input value={extra.notes||''} onChange={e=>setExtra('notes', e.target.value)} className="input-field"/>
+              </div>
+            </>}
+            <div className="md:col-span-2 flex flex-wrap items-center gap-2">
+              <button type="button" onClick={()=>setShowExtra(v=>!v)} className="text-xs font-bold underline" style={{color:'var(--hv-teal-dark)'}}>{showExtra ? 'إخفاء التفاصيل الإضافية' : '+ تفاصيل إضافية (هاتف آخر، بطاقة، عنوان)'}</button>
+              <button type="button" onClick={saveContact} disabled={savingContact || !form.client_name} className="btn-gold px-3 py-1.5 rounded-lg text-xs font-bold">{savingContact ? '...' : (form.client_contact_id ? '💾 تحديث بيانات الشخص المحفوظ' : '💾 حفظ بيانات الشخص للمرة القادمة')}</button>
             </div>
           </div>
           <div>
@@ -3290,6 +3344,10 @@ const InvoiceViewModal = ({ invoice, parent, properties, currentUser, onClose, o
           <div className="grid grid-cols-2 gap-4 mb-6 text-sm">
             <div><strong>العميل:</strong> {invoice.client_name}</div>
             <div><strong>الهاتف:</strong> <span dir="ltr">{invoice.client_phone||'-'}</span></div>
+            {invoice.client_extra?.phone2 && <div><strong>هاتف آخر:</strong> <span dir="ltr">{invoice.client_extra.phone2}</span></div>}
+            {invoice.client_extra?.id_number && <div><strong>رقم البطاقة:</strong> <span dir="ltr">{invoice.client_extra.id_number}</span></div>}
+            {invoice.client_extra?.address && <div><strong>العنوان:</strong> {invoice.client_extra.address}</div>}
+            {invoice.client_extra?.notes && <div><strong>ملاحظات:</strong> {invoice.client_extra.notes}</div>}
             <div><strong>الوحدة:</strong> {property?.name}</div>
             <div><strong>أنشأها:</strong> {invoice.created_by}</div>
             <div><strong>تاريخ الإصدار:</strong> {formatDate(invoice.created_at)}</div>
@@ -3385,7 +3443,7 @@ const InvoiceCompareModal = ({ preliminary, final, properties, onClose }) => {
   );
 };
 
-const InvoicesPage = ({ data, currentUser, onSaveInvoice, onDeleteInvoice, showToast }) => {
+const InvoicesPage = ({ data, currentUser, onSaveInvoice, onSaveContact, onDeleteInvoice, showToast }) => {
   const [openInvoice, setOpenInvoice] = useState(null);
   const [editing, setEditing] = useState(null);
   const [creating, setCreating] = useState(false);
@@ -3478,7 +3536,7 @@ const InvoicesPage = ({ data, currentUser, onSaveInvoice, onDeleteInvoice, showT
         </div>
       )}
       
-      {(creating||editing) && <InvoiceFormModal invoice={editing} properties={data.properties} allInvoices={data.invoices} currentUser={currentUser} onClose={()=>{setCreating(false);setEditing(null);}} onSave={onSaveInvoice} showToast={showToast}/>}
+      {(creating||editing) && <InvoiceFormModal invoice={editing} properties={data.properties} allInvoices={data.invoices} contacts={data.contacts||[]} onSaveContact={onSaveContact} currentUser={currentUser} onClose={()=>{setCreating(false);setEditing(null);}} onSave={onSaveInvoice} showToast={showToast}/>}
       {openInvoice && <InvoiceViewModal invoice={openInvoice} parent={openInvoice.parent_invoice_id?data.invoices.find(i=>i.id===parseInt(openInvoice.parent_invoice_id)):null} properties={data.properties} currentUser={currentUser} onClose={()=>setOpenInvoice(null)} onCompare={handleCompare} onApprove={async (id, updates)=>{const ok=await onSaveInvoice({id,...openInvoice,...updates}, true);if(ok)showToast('تم الاعتماد');setOpenInvoice({...openInvoice,...updates});}}/>}
       {comparing && <InvoiceCompareModal preliminary={comparing.preliminary} final={comparing.final} properties={data.properties} onClose={()=>setComparing(null)}/>}
     </div>
@@ -4669,8 +4727,8 @@ const HV_TOUR_STEPS = [
     en:[`Estimates`, `An estimate prices the work on a unit: "preliminary" before the work, "final" after it. Filter by kind. Each card shows the total and four approval pills — Admin, Accounting, Operations, CEO — with ✓ when approved and ⌛ while waiting.`],
     ar:[`المقايسات`, `المقايسة هي تسعير الأعمال على وحدة: «مبدئية» قبل التنفيذ و«نهائية» بعده، واستخدم الفلتر للتنقل بينهما. كل كارت يعرض الإجمالي وأربع شارات اعتماد — إدارة، حسابات، العمليات، CEO — بعلامة ✓ بعد الاعتماد و⌛ أثناء الانتظار.`] },
   { c:'inv', page:'invoices', target:'inv-form', action:'open-invoice-form',
-    en:[`Creating an estimate`, `"New estimate" is open to every role. Choose the unit, write the client's name and phone and a description, then add items with quantity and unit price; line totals, subtotal, discount (with its reason) and the final total in EGP are calculated for you.`],
-    ar:[`إنشاء مقايسة`, `زر «مقايسة جديدة» متاح لكل الأدوار. اختر الوحدة واكتب اسم العميل وهاتفه والوصف، ثم أضف البنود بالكمية وسعر الوحدة، ويحسب النظام إجمالي كل بند والمجموع والخصم مع سببه والإجمالي النهائي بالجنيه.`] },
+    en:[`Creating an estimate`, `"New estimate" is open to every role. Choose the unit, then pick a saved person from the list (his name, phone and details fill in by themselves) or write a new one and press "save the person's data" so he is in the list next time. Write a description, then add items with quantity and unit price; line totals, subtotal, discount (with its reason) and the final total in EGP are calculated for you.`],
+    ar:[`إنشاء مقايسة`, `زر «مقايسة جديدة» متاح لكل الأدوار. اختر الوحدة، ثم اختر شخصاً محفوظاً من القائمة (يُعبَّأ اسمه وهاتفه وبياناته تلقائياً) أو اكتب شخصاً جديداً واضغط «حفظ بيانات الشخص» ليظهر في القائمة المرة القادمة. اكتب الوصف ثم أضف البنود بالكمية وسعر الوحدة، ويحسب النظام إجمالي كل بند والمجموع والخصم مع سببه والإجمالي النهائي بالجنيه.`] },
   { c:'inv', page:'invoices', target:'inv-version', action:'open-invoice-form',
     en:[`Preliminary or final`, `Always start with a preliminary estimate. A final estimate can only be created linked to a preliminary one for the same unit that has all four approvals. Management can edit estimates; only the CEO can delete them.`],
     ar:[`مبدئية أم نهائية`, `ابدأ دائماً بمقايسة مبدئية. المقايسة النهائية لا تُنشأ إلا مرتبطة بمقايسة مبدئية لنفس الوحدة ومعتمدة من المستويات الأربعة. التعديل للإدارة، والحذف للرئيس التنفيذي فقط.`] },
@@ -4786,7 +4844,7 @@ const App = () => {
     if (!supabaseClient) return;
     setLoading(true);
     try {
-      const [users, tasks, taskTypes, properties, stores, invoices, attachments, comments, meetings, taskFiles] = await Promise.all([
+      const [users, tasks, taskTypes, properties, stores, invoices, attachments, comments, meetings, taskFiles, contacts] = await Promise.all([
         supabaseClient.from('hv_users').select('*').order('id'),
         supabaseClient.from('hv_tasks').select('*').order('task_date',{ascending:false}),
         supabaseClient.from('hv_task_types').select('*').order('id'),
@@ -4797,11 +4855,13 @@ const App = () => {
         supabaseClient.from('hv_comments').select('*').order('created_at',{ascending:false}),
         supabaseClient.from('hv_meetings').select('*').order('meeting_date',{ascending:false}),
         supabaseClient.from('hv_task_files').select('*').order('created_at',{ascending:false}),
+        supabaseClient.from('hv_invoice_contacts').select('*').order('name'),   // saved people for the مقايسة form
       ]);
       setData({
         users: users.data||[], tasks: tasks.data||[], taskTypes: taskTypes.data||[],
         properties: properties.data||[], stores: stores.data||[], invoices: invoices.data||[],
-        attachments: attachments.data||[], comments: comments.data||[], meetings: meetings.data||[], taskFiles: taskFiles.data||[]
+        attachments: attachments.data||[], comments: comments.data||[], meetings: meetings.data||[], taskFiles: taskFiles.data||[],
+        contacts: contacts.data||[]
       });
     } catch (e) { showToast('فشل التحميل: '+e.message, 'error'); }
     setLoading(false);
@@ -4961,6 +5021,18 @@ const App = () => {
     return true;
   };
   
+  // Saved person for the مقايسة form: insert a new one or update an existing one; returns the saved row
+  const saveContact = async (c) => {
+    const { id, ...payload } = c;
+    payload.updated_at = new Date().toISOString();
+    if (!id) payload.created_by = currentUser?.name || null;
+    const q = id ? supabaseClient.from('hv_invoice_contacts').update(payload).eq('id', id) : supabaseClient.from('hv_invoice_contacts').insert(payload);
+    const { data: row, error } = await q.select().single();
+    if (error) { showToast('فشل حفظ بيانات الشخص: '+error.message, 'error'); return null; }
+    setData(prev => ({...prev, contacts: id ? (prev.contacts||[]).map(x=>x.id===id?row:x) : [...(prev.contacts||[]), row].sort((a,b)=>(a.name||'').localeCompare(b.name||'','ar'))}));
+    return row;
+  };
+
   const deleteInvoice = async (id) => {
     const { error } = await supabaseClient.from('hv_invoices').delete().eq('id', id);
     if (error) { showToast('فشل: '+error.message, 'error'); return false; }
@@ -5038,6 +5110,8 @@ const App = () => {
     const mine = data.tasks.filter(t => needsReviewBy(t, currentUser)).length;
     return late + mine;
   }, [data.tasks, currentUser, today]);
+  // Red number on "مهامي": tasks assigned to me (main or shared) that are not completed yet
+  const myOpenCount = useMemo(() => currentUser ? data.tasks.filter(t => isUserAssigned(t, currentUser.id) && !isMissionComplete(t) && t.status !== 'cancelled').length : 0, [data.tasks, currentUser]);
   
   /* HV tour (shared engine hv-tour.js, shipped with the app by hv-shared/kit). The callbacks read live state through this ref.
      The app works normally when the script does not load: everything is guarded by window.HVTour. */
@@ -5097,7 +5171,7 @@ const App = () => {
       case 'task_files': return <TaskFilesPage {...props} onSaveFile={saveTaskFile} onDeleteFile={deleteTaskFile}/>;
       case 'create_task': return <CreateTaskPage data={data} currentUser={currentUser} onCreateTask={createTask} setCurrentPage={setCurrentPage} showToast={showToast} onAddTaskType={addTaskTypeReturn} onAddProperty={addPropertyReturn} onAddStore={addStoreReturn}/>;
       case 'meetings': return <MeetingsPage data={data} currentUser={currentUser} onSaveMeeting={saveMeeting} onUpdateMeeting={updateMeeting} onDeleteMeeting={deleteMeeting} showToast={showToast}/>;
-      case 'invoices': return <InvoicesPage data={data} currentUser={currentUser} onSaveInvoice={saveInvoice} onDeleteInvoice={deleteInvoice} showToast={showToast}/>;
+      case 'invoices': return <InvoicesPage data={data} currentUser={currentUser} onSaveInvoice={saveInvoice} onSaveContact={saveContact} onDeleteInvoice={deleteInvoice} showToast={showToast}/>;
       case 'kpi': return <KPIPage data={data} currentUser={currentUser}/>;
       case 'reports': return <ReportsPage data={data} currentUser={currentUser}/>;
       case 'audit': return <AuditPage data={data} currentUser={currentUser}/>;
@@ -5118,10 +5192,10 @@ const App = () => {
   
   return (
     <div className="flex min-h-screen" dir="rtl">
-      <Sidebar user={currentUser} currentPage={currentPage} setCurrentPage={setCurrentPage} onLogout={logout} alertsCount={alertsCount} onReconfig={()=>setNeedsConfig(true)}/>
-      <MobileDrawer user={currentUser} currentPage={currentPage} setCurrentPage={setCurrentPage} onLogout={logout} alertsCount={alertsCount} onReconfig={()=>setNeedsConfig(true)} open={mobileMenuOpen} onClose={()=>setMobileMenuOpen(false)}/>
+      <Sidebar user={currentUser} currentPage={currentPage} setCurrentPage={setCurrentPage} onLogout={logout} alertsCount={alertsCount} myOpenCount={myOpenCount} onReconfig={()=>setNeedsConfig(true)}/>
+      <MobileDrawer user={currentUser} currentPage={currentPage} setCurrentPage={setCurrentPage} onLogout={logout} alertsCount={alertsCount} myOpenCount={myOpenCount} onReconfig={()=>setNeedsConfig(true)} open={mobileMenuOpen} onClose={()=>setMobileMenuOpen(false)}/>
       <main className="flex-1 overflow-x-hidden min-w-0">
-        <MobileHeader user={currentUser} currentPage={currentPage} onMenuClick={()=>setMobileMenuOpen(true)} alertsCount={alertsCount}/>
+        <MobileHeader user={currentUser} currentPage={currentPage} onMenuClick={()=>setMobileMenuOpen(true)} alertsCount={alertsCount} myOpenCount={myOpenCount}/>
         {loading && <div className="fixed top-16 right-1/2 z-50 bg-white px-4 py-2 rounded-full card-shadow flex items-center gap-2"><div className="loader" style={{width:14,height:14,borderWidth:2}}></div><span className="text-xs font-bold">جاري التحميل...</span></div>}
         {renderPage()}
         {linkedTaskId && data.tasks.length > 0 && (() => {
