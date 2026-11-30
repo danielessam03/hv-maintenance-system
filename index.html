@@ -449,6 +449,18 @@ const isAwaitingSupervisor = (t) => !!t.admin_revised_at && !t.supervisor_revise
 const isFullyReviewed = (t) => !!t.supervisor_revised_at;
 const REVIEWER_ROLES = ['admin','admin_supervisor','ceo','accountant'];
 const SENIOR_ROLES = ['admin_supervisor','ceo'];
+/* مقايسة approval chain (Daniel 2026-11-30): 1) الحسابات (the accountant; the CEO may step in) → 2) مسؤول العمليات → 3) الرئيس التنفيذي.
+   Creating the estimate is the submission: admin_approved_at / _by = who submitted it and when (no gate). */
+const INVOICE_STAGES = [
+  { key:'accounting', label:'الحسابات',        done:(i)=>!!i.accounting_confirmed,  ready:()=>true,                       roles:['accountant','ceo'],       btn:'أكّد الحسابات' },
+  { key:'supervisor', label:'مسؤول العمليات',   done:(i)=>!!i.supervisor_approved_at, ready:(i)=>!!i.accounting_confirmed,  roles:['admin_supervisor','ceo'], btn:'اعتمد' },
+  { key:'ceo',        label:'الرئيس التنفيذي',  done:(i)=>!!i.ceo_approved_at,        ready:(i)=>!!i.supervisor_approved_at, roles:['ceo'],                    btn:'اعتمد نهائياً' },
+];
+const isInvoiceFullyApproved = (i) => INVOICE_STAGES.every(st => st.done(i));
+const invoiceNextStage = (i) => INVOICE_STAGES.find(st => !st.done(i)) || null;                 // the stage waiting now
+const invoiceNeedsMe = (i, user) => { const st = invoiceNextStage(i); return !!(st && user && user.role === st.roles[0]); };   // my own stage (the CEO only for the final one)
+const invoiceCanAct = (i, user, key) => { const st = INVOICE_STAGES.find(x => x.key === key); return !!(st && user && !st.done(i) && st.ready(i) && st.roles.includes(user.role)); };
+const invoiceStageBy = (i, key) => key === 'accounting' ? [i.accounting_confirmed_by, i.accounting_confirmed_at] : key === 'supervisor' ? [i.supervisor_approved_by, i.supervisor_approved_at] : [i.ceo_approved_by, i.ceo_approved_at];
 /* Does THIS user have to act on the task (review it)? */
 const needsReviewBy = (t, user) => {
   if (!user) return false;
@@ -1066,7 +1078,7 @@ const LoginPage = ({ onLogin, onReconfig }) => {
             <p className="text-white/80 leading-relaxed">منصة احترافية لإدارة عمليات الصيانة، التشطيب، المخزون، والمقايسات.</p>
             <div className="mt-6"><span className="live-indicator"><span className="live-dot"></span> متصل بقاعدة البيانات</span></div>
           </div>
-          <div className="text-white/60 text-sm">© 2026 Home Vacation • الإصدار 7.9</div>
+          <div className="text-white/60 text-sm">© 2026 Home Vacation • الإصدار 8.0</div>
         </div>
         <div className="p-8 lg:p-12 flex flex-col justify-center">
           <div className="lg:hidden mb-8"><HVLogo size="md"/></div>
@@ -2040,6 +2052,29 @@ const RepeatTaskPrompt = ({ task, onClose, onConfirm, showToast }) => {
 };
 
 // ==================== MY DAY ====================
+/* One estimate waiting for the current user's stage (يومي / التنبيهات); opens it on the estimates page */
+const InvoiceMiniCard = ({ inv, properties, onOpen }) => {
+  const stage = invoiceNextStage(inv);
+  const property = (properties||[]).find(p => p.id === inv.property_id);
+  return (
+    <div className="task-card card-shadow p-4 cursor-pointer" onClick={onOpen}>
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 flex-wrap mb-1">
+            <span className={`badge ${inv.invoice_version==='final'?'badge-revised':'badge-progress'}`}>{inv.invoice_version==='preliminary'?'مبدئية':'نهائية'}</span>
+            <span className="badge text-[10px]" style={{background:'var(--hv-gold)',color:'#fff'}}><Icon name="bell" size={10}/>{stage ? 'بانتظار ' + stage.label : 'معتمدة'}</span>
+          </div>
+          <div className="font-display font-bold">{inv.invoice_number}</div>
+          <div className="text-xs" style={{color:'var(--hv-muted)'}}>{inv.client_name} • {property?.name||'-'} • {formatDateShort(inv.created_at)}</div>
+        </div>
+        <div className="text-left shrink-0"><div className="font-display font-black text-lg" style={{color:'var(--hv-teal-deep)'}}>{parseFloat(inv.final_total||inv.total_amount||0).toFixed(0)}</div><div className="text-[10px]" style={{color:'var(--hv-muted)'}}>ج.م</div></div>
+      </div>
+      <button className="btn-primary w-full mt-3 py-1.5 rounded-lg text-xs font-bold">افتح للاعتماد</button>
+    </div>
+  );
+};
+const openInvoiceFromCard = (inv, setCurrentPage) => { window.__hvOpenInvoice = inv.id; if (setCurrentPage) setCurrentPage('invoices'); };
+
 const MyDayPage = ({ data, currentUser, onUpdateTask, onAddComment, onReloadAttachments, onDeleteTask, showToast, setCurrentPage }) => {
   const ATTENTION_CAP = 6; // show the most urgent few here; the rest live in التنبيهات
   const [openTask, setOpenTask] = useState(null);
@@ -2062,6 +2097,8 @@ const MyDayPage = ({ data, currentUser, onUpdateTask, onAddComment, onReloadAtta
   const myTasksSorted = useMemo(() => sortTasksByPriority(myTasks, currentUser), [myTasks, currentUser]);
   // Multi-assignee tasks where colleagues confirmed and my confirmation is the missing one
   const myConfirmQueue = useMemo(() => sortTasksByPriority(data.tasks.filter(t => needsConfirmationBy(t, currentUser)), currentUser), [data.tasks, currentUser]);
+  // مقايسات waiting for my stage of the approval chain (accountant / operations manager / CEO)
+  const myInvoiceQueue = useMemo(() => (data.invoices||[]).filter(i => invoiceNeedsMe(i, currentUser)), [data.invoices, currentUser]);
   /* HV tour: 'open-task' opens one of this user's tasks as a read-only example (the tour overlay blocks every click); 'close' closes it */
   useEffect(() => {
     const onTour = (e) => {
@@ -2128,6 +2165,23 @@ const MyDayPage = ({ data, currentUser, onUpdateTask, onAddComment, onReloadAtta
           <div className="text-xs mb-3" style={{color:'var(--hv-muted)'}}>زملاؤك أكّدوا نصيبهم من هذه المهام؛ لا تُعتبر المهمة منجزة حتى تؤكد أنت أيضاً.</div>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {myConfirmQueue.map(renderCard)}
+          </div>
+        </div>
+      )}
+
+      {myInvoiceQueue.length > 0 && (
+        <div className="mb-8" data-tour="myday-invoices">
+          <div className="flex items-center gap-3 mb-3">
+            <h3 className="font-display font-bold text-xl flex items-center gap-2" style={{color:'var(--hv-gold-dark)'}}>
+              <Icon name="invoice" size={20}/>مقايسات بانتظار اعتمادك ({myInvoiceQueue.length})
+            </h3>
+            <div className="flex-1 h-px" style={{background:'var(--hv-line)'}}></div>
+            {myInvoiceQueue.length > ATTENTION_CAP && setCurrentPage && (
+              <button onClick={()=>setCurrentPage('invoices')} className="btn-ghost px-3 py-1.5 rounded-lg text-xs font-bold">عرض الكل ({myInvoiceQueue.length})</button>
+            )}
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {myInvoiceQueue.slice(0, ATTENTION_CAP).map(inv => <InvoiceMiniCard key={inv.id} inv={inv} properties={data.properties} onOpen={()=>openInvoiceFromCard(inv, setCurrentPage)}/>)}
           </div>
         </div>
       )}
@@ -3061,7 +3115,7 @@ const InvoiceFormModal = ({ invoice, properties, allInvoices, contacts, onSaveCo
   const finalTotal = subtotal - discount;
   
   // For final version: only allow linking to FULLY APPROVED preliminary invoices
-  const isInvoiceFullyApproved = (inv) => !!(inv.admin_approved_at && inv.supervisor_approved_at && inv.accounting_confirmed && inv.ceo_approved_at);
+  // fully approved = the three stages of INVOICE_STAGES (الحسابات ← مسؤول العمليات ← الرئيس التنفيذي)
   const preliminaryParents = allInvoices.filter(i => i.invoice_version === 'preliminary' && isInvoiceFullyApproved(i) && (!form.property_id || i.property_id === parseInt(form.property_id)));
   
   const handleSave = async () => {
@@ -3216,32 +3270,15 @@ const InvoiceViewModal = ({ invoice, parent, properties, currentUser, onClose, o
   const property = properties.find(p=>p.id===invoice.property_id);
   const handlePrint = () => window.print();
   
-  // Approval state
-  const adminApproved = !!invoice.admin_approved_at;
-  const supervisorApproved = !!invoice.supervisor_approved_at;
-  const accountingConfirmed = !!invoice.accounting_confirmed;
-  const ceoApproved = !!invoice.ceo_approved_at;
-  const fullyApproved = adminApproved && supervisorApproved && accountingConfirmed && ceoApproved;
-  
-  // Permissions
-  const canAdminApprove = ['admin','admin_supervisor','ceo'].includes(currentUser.role) && !adminApproved;
-  const canSupervisorApprove = ['admin_supervisor','ceo'].includes(currentUser.role) && adminApproved && !supervisorApproved;
-  const canCeoApprove = currentUser.role === 'ceo' && supervisorApproved && accountingConfirmed && !ceoApproved;
-  const canConfirmAccounting = ['admin_supervisor','ceo','accountant'].includes(currentUser.role) && adminApproved && !accountingConfirmed;
-  
-  const handleApprove = async (level) => {
+  const fullyApproved = isInvoiceFullyApproved(invoice);
+  const handleApprove = async (key) => {
+    if (!invoiceCanAct(invoice, currentUser, key)) return;
     const now = new Date().toISOString();
-    let updates = {};
-    if (level === 'admin') {
-      updates = { admin_approved_at: now, admin_approved_by: currentUser.name };
-    } else if (level === 'supervisor') {
-      updates = { supervisor_approved_at: now, supervisor_approved_by: currentUser.name };
-    } else if (level === 'accounting') {
-      updates = { accounting_confirmed: true };
-    } else if (level === 'ceo') {
-      updates = { ceo_approved_at: now, ceo_approved_by: currentUser.name };
-    }
-    updates.audit_trail = [...(invoice.audit_trail||[]), {action:`اعتماد ${level==='admin'?'الإدارة':level==='supervisor'?'مسؤول العمليات':level==='accounting'?'الحسابات':'الرئيس التنفيذي'}`, by:currentUser.name, timestamp:now}];
+    const stage = INVOICE_STAGES.find(st => st.key === key);
+    const updates = key === 'accounting' ? { accounting_confirmed: true, accounting_confirmed_at: now, accounting_confirmed_by: currentUser.name }
+      : key === 'supervisor' ? { supervisor_approved_at: now, supervisor_approved_by: currentUser.name }
+      : { ceo_approved_at: now, ceo_approved_by: currentUser.name };
+    updates.audit_trail = [...(invoice.audit_trail||[]), {action:`اعتماد ${stage.label}`, by:currentUser.name, timestamp:now}];
     await onApprove(invoice.id, updates);
   };
   
@@ -3263,63 +3300,22 @@ const InvoiceViewModal = ({ invoice, parent, properties, currentUser, onClose, o
             <h3 className="font-display font-bold text-lg" style={{color:'var(--hv-teal-deep)'}}>مسار الاعتماد</h3>
             {fullyApproved && <span className="badge badge-done"><Icon name="check" size={12}/>معتمد بالكامل</span>}
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-            {/* Admin */}
-            <div className="p-3 rounded-xl border-2" style={{borderColor:adminApproved?'var(--hv-success)':'var(--hv-line)', background:adminApproved?'rgba(46,125,91,0.06)':'#fff'}}>
-              <div className="text-xs font-bold mb-1" style={{color:'var(--hv-muted)'}}>1. الإدارة</div>
-              {adminApproved ? (
-                <>
-                  <div className="text-sm font-bold" style={{color:'var(--hv-success)'}}><Icon name="check" size={12} className="inline"/> معتمد</div>
-                  <div className="text-[10px]" style={{color:'var(--hv-muted)'}}>{invoice.admin_approved_by} • {formatDateShort(invoice.admin_approved_at)}</div>
-                </>
-              ) : canAdminApprove ? (
-                <button onClick={()=>handleApprove('admin')} className="btn-primary w-full py-1.5 rounded-lg text-xs font-bold">اعتمد</button>
-              ) : (
-                <div className="text-xs" style={{color:'var(--hv-muted)'}}>بانتظار الإدارة</div>
-              )}
-            </div>
-            
-            {/* Accounting */}
-            <div className="p-3 rounded-xl border-2" style={{borderColor:accountingConfirmed?'var(--hv-success)':'var(--hv-line)', background:accountingConfirmed?'rgba(46,125,91,0.06)':'#fff', opacity:!adminApproved?0.5:1}}>
-              <div className="text-xs font-bold mb-1" style={{color:'var(--hv-muted)'}}>2. الحسابات</div>
-              {accountingConfirmed ? (
-                <div className="text-sm font-bold" style={{color:'var(--hv-success)'}}><Icon name="check" size={12} className="inline"/> تم تأكيد الحسابات</div>
-              ) : canConfirmAccounting ? (
-                <button onClick={()=>handleApprove('accounting')} className="btn-primary w-full py-1.5 rounded-lg text-xs font-bold">أكّد الحسابات</button>
-              ) : (
-                <div className="text-xs" style={{color:'var(--hv-muted)'}}>بانتظار الحسابات</div>
-              )}
-            </div>
-            
-            {/* Supervisor */}
-            <div className="p-3 rounded-xl border-2" style={{borderColor:supervisorApproved?'var(--hv-success)':'var(--hv-line)', background:supervisorApproved?'rgba(46,125,91,0.06)':'#fff', opacity:!(adminApproved&&accountingConfirmed)?0.5:1}}>
-              <div className="text-xs font-bold mb-1" style={{color:'var(--hv-muted)'}}>3. مسؤول العمليات</div>
-              {supervisorApproved ? (
-                <>
-                  <div className="text-sm font-bold" style={{color:'var(--hv-success)'}}><Icon name="check" size={12} className="inline"/> معتمد</div>
-                  <div className="text-[10px]" style={{color:'var(--hv-muted)'}}>{invoice.supervisor_approved_by} • {formatDateShort(invoice.supervisor_approved_at)}</div>
-                </>
-              ) : canSupervisorApprove && accountingConfirmed ? (
-                <button onClick={()=>handleApprove('supervisor')} className="btn-primary w-full py-1.5 rounded-lg text-xs font-bold">اعتمد</button>
-              ) : (
-                <div className="text-xs" style={{color:'var(--hv-muted)'}}>{!accountingConfirmed?'بانتظار الحسابات':'بانتظار مسؤول العمليات'}</div>
-              )}
-            </div>
-            
-            {/* CEO */}
-            <div data-tour="gate-ceo" className="p-3 rounded-xl border-2" style={{borderColor:ceoApproved?'var(--hv-success)':'var(--hv-line)', background:ceoApproved?'rgba(46,125,91,0.06)':'#fff', opacity:!supervisorApproved?0.5:1}}>
-              <div className="text-xs font-bold mb-1" style={{color:'var(--hv-muted)'}}>4. الرئيس التنفيذي</div>
-              {ceoApproved ? (
-                <>
-                  <div className="text-sm font-bold" style={{color:'var(--hv-success)'}}><Icon name="check" size={12} className="inline"/> معتمد</div>
-                  <div className="text-[10px]" style={{color:'var(--hv-muted)'}}>{invoice.ceo_approved_by} • {formatDateShort(invoice.ceo_approved_at)}</div>
-                </>
-              ) : canCeoApprove ? (
-                <button onClick={()=>handleApprove('ceo')} className="btn-gold w-full py-1.5 rounded-lg text-xs font-bold">اعتمد نهائياً</button>
-              ) : (
-                <div className="text-xs" style={{color:'var(--hv-muted)'}}>بانتظار الرئيس التنفيذي</div>
-              )}
-            </div>
+          <div className="text-xs mb-3" style={{color:'var(--hv-muted)'}}>قدّمها: <strong style={{color:'var(--hv-teal-deep)'}}>{invoice.admin_approved_by || invoice.created_by || '—'}</strong>{(invoice.admin_approved_at || invoice.created_at) ? ' • ' + formatDateShort(invoice.admin_approved_at || invoice.created_at) : ''}</div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {INVOICE_STAGES.map((st, idx) => { const done = st.done(invoice), ready = st.ready(invoice), can = invoiceCanAct(invoice, currentUser, st.key); const [by, at] = invoiceStageBy(invoice, st.key); return (
+              <div key={st.key} data-tour={st.key==='ceo'?'gate-ceo':undefined} className="p-3 rounded-xl border-2" style={{borderColor:done?'var(--hv-success)':can?'var(--hv-gold)':'var(--hv-line)', background:done?'rgba(46,125,91,0.06)':'#fff', opacity:(!ready&&!done)?0.5:1}}>
+                <div className="text-xs font-bold mb-1" style={{color:'var(--hv-muted)'}}>{idx+1}. {st.label}</div>
+                {done ? (
+                  <>
+                    <div className="text-sm font-bold" style={{color:'var(--hv-success)'}}><Icon name="check" size={12} className="inline"/> معتمد</div>
+                    {(by || at) && <div className="text-[10px]" style={{color:'var(--hv-muted)'}}>{by || ''}{at ? ' • ' + formatDateShort(at) : ''}</div>}
+                  </>
+                ) : can ? (
+                  <button onClick={()=>handleApprove(st.key)} className={`${st.key==='ceo'?'btn-gold':'btn-primary'} w-full py-1.5 rounded-lg text-xs font-bold`}>{st.btn}</button>
+                ) : (
+                  <div className="text-xs" style={{color:'var(--hv-muted)'}}>بانتظار {ready ? st.label : INVOICE_STAGES[idx-1].label}</div>
+                )}
+              </div>); })}
           </div>
           {invoice.invoice_version === 'preliminary' && fullyApproved && (
             <div className="mt-3 p-3 rounded-xl text-sm" style={{background:'rgba(46,125,91,0.08)',color:'var(--hv-success)'}}>
@@ -3372,8 +3368,8 @@ const InvoiceViewModal = ({ invoice, parent, properties, currentUser, onClose, o
             <div className="mt-6 p-4 rounded-xl border print-avoid-break" style={{borderColor:'var(--hv-line)',background:'#fafafa'}}>
               <div className="text-xs font-bold mb-2" style={{color:'var(--hv-success)'}}>الاعتمادات:</div>
               <div className="grid grid-cols-4 gap-2 text-xs">
-                <div><strong>الإدارة:</strong> {invoice.admin_approved_by}</div>
-                <div><strong>الحسابات:</strong> ✓ تم</div>
+                <div><strong>قدّمها:</strong> {invoice.admin_approved_by || invoice.created_by}</div>
+                <div><strong>الحسابات:</strong> {invoice.accounting_confirmed_by || '✓ تم'}</div>
                 <div><strong>مسؤول العمليات:</strong> {invoice.supervisor_approved_by}</div>
                 <div><strong>الرئيس التنفيذي:</strong> {invoice.ceo_approved_by}</div>
               </div>
@@ -3444,16 +3440,19 @@ const InvoiceCompareModal = ({ preliminary, final, properties, onClose }) => {
 };
 
 const InvoicesPage = ({ data, currentUser, onSaveInvoice, onSaveContact, onDeleteInvoice, showToast }) => {
-  const [openInvoice, setOpenInvoice] = useState(null);
+  const [openInvoice, setOpenInvoice] = useState(() => { const id = window.__hvOpenInvoice; window.__hvOpenInvoice = null; return id ? (data.invoices.find(i => i.id === id) || null) : null; });   // from يومي / التنبيهات
   const [editing, setEditing] = useState(null);
   const [creating, setCreating] = useState(false);
   const [comparing, setComparing] = useState(null);
   const [filter, setFilter] = useState('all');
   
+  const mineCount = data.invoices.filter(i => invoiceNeedsMe(i, currentUser)).length;   // waiting for MY stage
   const filtered = useMemo(() => {
-    if (filter === 'all') return data.invoices;
-    return data.invoices.filter(i => i.invoice_version === filter);
-  }, [data.invoices, filter]);
+    const byMe = (a, b) => (invoiceNeedsMe(b, currentUser) ? 1 : 0) - (invoiceNeedsMe(a, currentUser) ? 1 : 0);   // mine first
+    if (filter === 'mine') return data.invoices.filter(i => invoiceNeedsMe(i, currentUser));
+    if (filter === 'all') return [...data.invoices].sort(byMe);
+    return data.invoices.filter(i => i.invoice_version === filter).sort(byMe);
+  }, [data.invoices, filter, currentUser]);
   
   const handleCompare = (inv, parent) => {
     setOpenInvoice(null);
@@ -3488,6 +3487,7 @@ const InvoicesPage = ({ data, currentUser, onSaveInvoice, onSaveContact, onDelet
         <button onClick={()=>setFilter('all')} className={`tab-btn ${filter==='all'?'active':''}`}>الكل ({data.invoices.length})</button>
         <button onClick={()=>setFilter('preliminary')} className={`tab-btn ${filter==='preliminary'?'active':''}`}>مبدئية ({data.invoices.filter(i=>i.invoice_version==='preliminary').length})</button>
         <button onClick={()=>setFilter('final')} className={`tab-btn ${filter==='final'?'active':''}`}>نهائية ({data.invoices.filter(i=>i.invoice_version==='final').length})</button>
+        {REVIEWER_ROLES.includes(currentUser.role) && <button onClick={()=>setFilter('mine')} className={`tab-btn ${filter==='mine'?'active':''}`} style={mineCount?{color:'var(--hv-gold-dark)',fontWeight:800}:undefined}>بانتظار اعتمادي ({mineCount})</button>}
       </div>
       
       {filtered.length===0 ? (
@@ -3520,10 +3520,9 @@ const InvoicesPage = ({ data, currentUser, onSaveInvoice, onSaveContact, onDelet
                 {inv.discount_amount > 0 && <div className="text-xs mb-2" style={{color:'var(--hv-danger)'}}>خصم: {parseFloat(inv.discount_amount).toFixed(0)} ج.م</div>}
                 {/* Approval pills */}
                 <div className="flex gap-1 mb-2 flex-wrap">
-                  <span className="text-[9px] px-2 py-0.5 rounded" style={{background:inv.admin_approved_at?'rgba(46,125,91,0.12)':'rgba(212,168,90,0.10)',color:inv.admin_approved_at?'var(--hv-success)':'var(--hv-muted)'}}>إدارة {inv.admin_approved_at?'✓':'⌛'}</span>
-                  <span className="text-[9px] px-2 py-0.5 rounded" style={{background:inv.accounting_confirmed?'rgba(46,125,91,0.12)':'rgba(212,168,90,0.10)',color:inv.accounting_confirmed?'var(--hv-success)':'var(--hv-muted)'}}>حسابات {inv.accounting_confirmed?'✓':'⌛'}</span>
-                  <span className="text-[9px] px-2 py-0.5 rounded" style={{background:inv.supervisor_approved_at?'rgba(46,125,91,0.12)':'rgba(212,168,90,0.10)',color:inv.supervisor_approved_at?'var(--hv-success)':'var(--hv-muted)'}}>العمليات {inv.supervisor_approved_at?'✓':'⌛'}</span>
-                  <span className="text-[9px] px-2 py-0.5 rounded" style={{background:inv.ceo_approved_at?'rgba(46,125,91,0.12)':'rgba(212,168,90,0.10)',color:inv.ceo_approved_at?'var(--hv-success)':'var(--hv-muted)'}}>CEO {inv.ceo_approved_at?'✓':'⌛'}</span>
+                  {invoiceNeedsMe(inv, currentUser) && <span className="badge text-[10px]" style={{background:'var(--hv-gold)',color:'#fff'}}><Icon name="bell" size={10}/>بانتظار اعتمادك</span>}
+                  {INVOICE_STAGES.map(st => <span key={st.key} className="text-[9px] px-2 py-0.5 rounded" style={{background:st.done(inv)?'rgba(46,125,91,0.12)':'rgba(212,168,90,0.10)',color:st.done(inv)?'var(--hv-success)':'var(--hv-muted)'}}>{st.label} {st.done(inv)?'✓':'⌛'}</span>)}
+                  {isInvoiceFullyApproved(inv) && <span className="badge badge-done text-[10px]"><Icon name="check" size={10}/>معتمدة بالكامل</span>}
                 </div>
                 <div className="flex gap-2 pt-3 border-t" style={{borderColor:'var(--hv-line)'}}>
                   <button onClick={()=>setOpenInvoice(inv)} className="btn-ghost flex-1 py-1.5 rounded-lg text-xs flex items-center justify-center gap-1"><Icon name="eye" size={12}/>عرض / طباعة</button>
@@ -4030,8 +4029,9 @@ const AuditPage = ({ data, currentUser }) => {
 };
 
 // ==================== ALERTS PAGE ====================
-const AlertsPage = ({ data, currentUser, onUpdateTask, onAddComment, onReloadAttachments, onDeleteTask, showToast }) => {
+const AlertsPage = ({ data, currentUser, onUpdateTask, onAddComment, onReloadAttachments, onDeleteTask, showToast, setCurrentPage }) => {
   const [openTask, setOpenTask] = useState(null);
+  const invNeedsMe = (data.invoices||[]).filter(i => invoiceNeedsMe(i, currentUser));   // مقايسات waiting for my stage
   const today = new Date().toISOString().split('T')[0];
   const lateTasks = sortTasksByPriority(data.tasks.filter(t => isTaskLate(t)), currentUser);
   const needsAdminRevise = sortTasksByPriority(data.tasks.filter(t => isReadyForAdminReview(t)), currentUser);
@@ -4039,7 +4039,15 @@ const AlertsPage = ({ data, currentUser, onUpdateTask, onAddComment, onReloadAtt
   
   return (
     <div className="p-8 max-w-7xl mx-auto" data-tour="alerts-page">
-      <PageHeader title="التنبيهات" subtitle={`${lateTasks.length+needsAdminRevise.length+needsSupervisorRevise.length} تنبيه`}/>
+      <PageHeader title="التنبيهات" subtitle={`${lateTasks.length+needsAdminRevise.length+needsSupervisorRevise.length+invNeedsMe.length} تنبيه`}/>
+      {invNeedsMe.length > 0 && (
+        <div className="mb-6" data-tour="alerts-invoices">
+          <h3 className="font-display font-bold text-lg mb-3" style={{color:'var(--hv-gold-dark)'}}>مقايسات بانتظار اعتمادك ({invNeedsMe.length})</h3>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {invNeedsMe.map(inv => <InvoiceMiniCard key={inv.id} inv={inv} properties={data.properties} onOpen={()=>openInvoiceFromCard(inv, setCurrentPage)}/>)}
+          </div>
+        </div>
+      )}
       {[
         {title:`مهام متأخرة (${lateTasks.length})`,tasks:lateTasks,color:'var(--hv-danger)'},
         {title:`بانتظار مراجعة الإدارة (${needsAdminRevise.length})`,tasks:needsAdminRevise,color:'var(--hv-warning)'},
@@ -4724,17 +4732,17 @@ const HV_TOUR_STEPS = [
 
   /* ---------- Estimates (مقايسات) ---------- */
   { c:'inv', page:'invoices', target:'inv-filter',
-    en:[`Estimates`, `An estimate prices the work on a unit: "preliminary" before the work, "final" after it. Filter by kind. Each card shows the total and four approval pills — Admin, Accounting, Operations, CEO — with ✓ when approved and ⌛ while waiting.`],
-    ar:[`المقايسات`, `المقايسة هي تسعير الأعمال على وحدة: «مبدئية» قبل التنفيذ و«نهائية» بعده، واستخدم الفلتر للتنقل بينهما. كل كارت يعرض الإجمالي وأربع شارات اعتماد — إدارة، حسابات، العمليات، CEO — بعلامة ✓ بعد الاعتماد و⌛ أثناء الانتظار.`] },
+    en:[`Estimates`, `An estimate prices the work on a unit: "preliminary" before the work, "final" after it. Filter by kind. Each card shows the total and three approval pills — Accounting, Operations manager, CEO — with ✓ when approved and ⌛ while waiting, plus "waiting for your approval" when it is your turn. The "بانتظار اعتمادي" filter lists only those.`],
+    ar:[`المقايسات`, `المقايسة هي تسعير الأعمال على وحدة: «مبدئية» قبل التنفيذ و«نهائية» بعده، واستخدم الفلتر للتنقل بينهما. كل كارت يعرض الإجمالي وثلاث شارات اعتماد — الحسابات، مسؤول العمليات، الرئيس التنفيذي — بعلامة ✓ بعد الاعتماد و⌛ أثناء الانتظار، وشارة «بانتظار اعتمادك» عندما يكون الدور عليك. فلتر «بانتظار اعتمادي» يعرض هذه فقط.`] },
   { c:'inv', page:'invoices', target:'inv-form', action:'open-invoice-form',
     en:[`Creating an estimate`, `"New estimate" is open to every role. Choose the unit, then pick a saved person from the list (his name, phone and details fill in by themselves) or write a new one and press "save the person's data" so he is in the list next time. Write a description, then add items with quantity and unit price; line totals, subtotal, discount (with its reason) and the final total in EGP are calculated for you.`],
     ar:[`إنشاء مقايسة`, `زر «مقايسة جديدة» متاح لكل الأدوار. اختر الوحدة، ثم اختر شخصاً محفوظاً من القائمة (يُعبَّأ اسمه وهاتفه وبياناته تلقائياً) أو اكتب شخصاً جديداً واضغط «حفظ بيانات الشخص» ليظهر في القائمة المرة القادمة. اكتب الوصف ثم أضف البنود بالكمية وسعر الوحدة، ويحسب النظام إجمالي كل بند والمجموع والخصم مع سببه والإجمالي النهائي بالجنيه.`] },
   { c:'inv', page:'invoices', target:'inv-version', action:'open-invoice-form',
-    en:[`Preliminary or final`, `Always start with a preliminary estimate. A final estimate can only be created linked to a preliminary one for the same unit that has all four approvals. Management can edit estimates; only the CEO can delete them.`],
-    ar:[`مبدئية أم نهائية`, `ابدأ دائماً بمقايسة مبدئية. المقايسة النهائية لا تُنشأ إلا مرتبطة بمقايسة مبدئية لنفس الوحدة ومعتمدة من المستويات الأربعة. التعديل للإدارة، والحذف للرئيس التنفيذي فقط.`] },
+    en:[`Preliminary or final`, `Always start with a preliminary estimate. A final estimate can only be created linked to a preliminary one for the same unit that has all three approvals. Management can edit estimates; only the CEO can delete them.`],
+    ar:[`مبدئية أم نهائية`, `ابدأ دائماً بمقايسة مبدئية. المقايسة النهائية لا تُنشأ إلا مرتبطة بمقايسة مبدئية لنفس الوحدة ومعتمدة من المراحل الثلاث. التعديل للإدارة، والحذف للرئيس التنفيذي فقط.`] },
   { c:'inv', page:'invoices', target:'inv-gates', action:'open-invoice',
-    en:[`The four approvals`, `In order: 1) Admin (admin, operations manager or CEO) → 2) Accounting (accountant, operations manager or CEO) → 3) Operations manager (or CEO) → 4) CEO final approval. Each button appears only to the right role once the previous step is done.`],
-    ar:[`مسار الاعتماد الرباعي`, `بالترتيب: 1) الإدارة (المدير أو مسؤول العمليات أو الرئيس التنفيذي) ← 2) الحسابات (المحاسب أو مسؤول العمليات أو الرئيس التنفيذي) ← 3) مسؤول العمليات (أو الرئيس التنفيذي) ← 4) الاعتماد النهائي من الرئيس التنفيذي. يظهر زر الاعتماد للدور المناسب فقط بعد اكتمال المرحلة السابقة.`] },
+    en:[`The three approvals`, `Creating the estimate is the submission ("submitted by" is shown above the stages). Then, in order: 1) Accounting — the accountant confirms (the CEO may step in) → 2) Operations manager (or CEO) → 3) CEO final approval. The accountant's button is there from the first moment; the other two appear only once the previous stage is done. Each person finds the estimates waiting for them in My Day and in Alerts.`],
+    ar:[`مسار الاعتماد الثلاثي`, `إنشاء المقايسة هو تقديمها (يظهر «قدّمها» فوق المراحل). ثم بالترتيب: 1) الحسابات — يؤكدها المحاسب (ويستطيع الرئيس التنفيذي ذلك عند الحاجة) ← 2) مسؤول العمليات (أو الرئيس التنفيذي) ← 3) الاعتماد النهائي من الرئيس التنفيذي. زر المحاسب موجود من اللحظة الأولى، والزران الآخران يظهران بعد اكتمال المرحلة السابقة. كل شخص يجد المقايسات التي تنتظره في «يومي» و«التنبيهات».`] },
   { c:'inv', page:'invoices', target:'gate-ceo', action:'open-invoice',
     en:[`Fully approved, print`, `After the CEO's approval the estimate is "Fully approved" and the approvals are printed on it; a preliminary one can now get its final estimate. "Print" gives an A4 estimate with the logo and signature lines.`],
     ar:[`اعتماد كامل وطباعة`, `بعد اعتماد الرئيس التنفيذي تصبح المقايسة «معتمدة بالكامل» وتُطبع الاعتمادات عليها، وإذا كانت مبدئية يمكن الآن إنشاء النهائية المرتبطة بها. زر «طباعة» يخرجها على ورق A4 بالشعار وخانات التوقيع.`] },
@@ -4781,11 +4789,11 @@ const HV_TOUR_STEPS = [
     en:[`Employee (موظف)`, `Your name and role are shown here; the role decides your pages and buttons. An employee sees My Day, My tasks and Estimates, works on assigned tasks (items, attachments, notes, submit) and can create estimates, but does not create or review tasks.`],
     ar:[`الموظف`, `يظهر هنا اسمك ودورك، والدور يحدد صفحاتك وأزرارك. الموظف يرى «يومي» و«مهامي» و«المقايسات»، وينفذ المهام المسندة إليه (البنود والمرفقات والملاحظات والتسليم)، ويمكنه إنشاء مقايسة، لكنه لا ينشئ مهاماً ولا يراجعها.`] },
   { c:'roles', target:null,
-    en:[`Admin (مدير) and accountant (محاسب)`, `Both create and assign tasks, see team tasks, the planner, meetings, KPIs, reports and alerts, give the admin review, mark tasks done and reopen them. The admin also approves estimates at step 1 and opens Settings; the accountant confirms accounting at step 2.`],
-    ar:[`المدير والمحاسب`, `كلاهما ينشئ المهام ويسندها، ويرى مهام الفريق والمخطط والاجتماعات والمؤشرات والتقارير والتنبيهات، ويعطي مراجعة الإدارة ويسجل الإنجاز ويعيد فتح المهام. المدير يعتمد المقايسات في المرحلة 1 ويدخل الإعدادات، والمحاسب يؤكد الحسابات في المرحلة 2.`] },
+    en:[`Admin (مدير) and accountant (محاسب)`, `Both create and assign tasks, see team tasks, the planner, meetings, KPIs, reports and alerts, give the admin review, mark tasks done and reopen them. The admin creates and submits estimates and opens Settings; the accountant gives the first approval of every estimate ("الحسابات") and sees the ones waiting for him in My Day and Alerts.`],
+    ar:[`المدير والمحاسب`, `كلاهما ينشئ المهام ويسندها، ويرى مهام الفريق والمخطط والاجتماعات والمؤشرات والتقارير والتنبيهات، ويعطي مراجعة الإدارة ويسجل الإنجاز ويعيد فتح المهام. المدير ينشئ المقايسات ويقدّمها ويدخل الإعدادات، والمحاسب يعطي الاعتماد الأول لكل مقايسة («الحسابات») ويرى ما ينتظره في «يومي» و«التنبيهات».`] },
   { c:'roles', target:null,
-    en:[`Operations manager (مسؤول العمليات) and CEO`, `Both give the senior review, edit and delete tasks and meetings, and see the audit log. The operations manager approves estimates at step 3; the CEO gives the final approval, manages users and login details, grants the reschedule permission and can move any task.`],
-    ar:[`مسؤول العمليات والرئيس التنفيذي`, `كلاهما يعطي المراجعة العليا ويعدّل ويحذف المهام والاجتماعات ويرى سجل التدقيق. مسؤول العمليات يعتمد المقايسات في المرحلة 3، والرئيس التنفيذي يعطي الاعتماد النهائي ويدير المستخدمين وبيانات الدخول ويمنح صلاحية تعديل المواعيد ويستطيع نقل أي مهمة.`] },
+    en:[`Operations manager (مسؤول العمليات) and CEO`, `Both give the senior review, edit and delete tasks and meetings, and see the audit log. The operations manager approves estimates at stage 2 (after accounting); the CEO gives the final approval, manages users and login details, grants the reschedule permission and can move any task.`],
+    ar:[`مسؤول العمليات والرئيس التنفيذي`, `كلاهما يعطي المراجعة العليا ويعدّل ويحذف المهام والاجتماعات ويرى سجل التدقيق. مسؤول العمليات يعتمد المقايسات في المرحلة 2 (بعد الحسابات)، والرئيس التنفيذي يعطي الاعتماد النهائي ويدير المستخدمين وبيانات الدخول ويمنح صلاحية تعديل المواعيد ويستطيع نقل أي مهمة.`] },
   { c:'roles', target:'systems', action:'open-menu',
     en:[`Other Home Vacation systems`, `Under "Other systems" you find HR & payroll, the property CRM, HV Ops and HV Finance — only the systems ticked for your account in HR. The same username and password work everywhere.`],
     ar:[`الأنظمة الأخرى`, `تحت «الأنظمة الأخرى» تجد الموارد البشرية والرواتب، وإدارة العقارات (CRM)، والتسويق وإدخال البيانات (HV Ops)، والحسابات والمالية (HV Finance) — فقط الأنظمة المفعّلة لحسابك من الموارد البشرية، وبنفس اسم المستخدم وكلمة المرور.`] },
@@ -5014,6 +5022,7 @@ const App = () => {
       if (error) { showToast('فشل: '+error.message, 'error'); return false; }
       if (row) setData(prev => ({...prev, invoices: prev.invoices.map(x=>x.id===id?row:x)}));
     } else {
+      if (!payload.admin_approved_at) { payload.admin_approved_at = new Date().toISOString(); payload.admin_approved_by = currentUser?.name || payload.created_by || null; }   // creating = submitting (no gate)
       const { data: row, error } = await supabaseClient.from('hv_invoices').insert(payload).select().single();
       if (error) { showToast('فشل: '+error.message, 'error'); return false; }
       if (row) setData(prev => ({...prev, invoices: [row, ...prev.invoices]}));
@@ -5108,8 +5117,9 @@ const App = () => {
     if (!currentUser || !REVIEWER_ROLES.includes(currentUser.role)) return 0;
     const late = data.tasks.filter(t => isTaskLate(t)).length;
     const mine = data.tasks.filter(t => needsReviewBy(t, currentUser)).length;
-    return late + mine;
-  }, [data.tasks, currentUser, today]);
+    const inv = (data.invoices||[]).filter(i => invoiceNeedsMe(i, currentUser)).length;   // مقايسات waiting for my stage
+    return late + mine + inv;
+  }, [data.tasks, data.invoices, currentUser, today]);
   // Red number on "مهامي": tasks assigned to me (main or shared) that are not completed yet
   const myOpenCount = useMemo(() => currentUser ? data.tasks.filter(t => isUserAssigned(t, currentUser.id) && !isMissionComplete(t) && t.status !== 'cancelled').length : 0, [data.tasks, currentUser]);
   
