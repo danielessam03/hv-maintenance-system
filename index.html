@@ -449,18 +449,19 @@ const isAwaitingSupervisor = (t) => !!t.admin_revised_at && !t.supervisor_revise
 const isFullyReviewed = (t) => !!t.supervisor_revised_at;
 const REVIEWER_ROLES = ['admin','admin_supervisor','ceo','accountant'];
 const SENIOR_ROLES = ['admin_supervisor','ceo'];
-/* مقايسة approval chain (Daniel 2026-11-30): 1) الحسابات (the accountant; the CEO may step in) → 2) مسؤول العمليات → 3) الرئيس التنفيذي.
-   Creating the estimate is the submission: admin_approved_at / _by = who submitted it and when (no gate). */
+/* مقايسة approval chain (Daniel 2026-12-02, الإصدار 8.1): 1) الإدارة (the admin; the CEO may step in — an estimate created
+   by the admin / CEO is stamped at creation) → 2) الحسابات (the accountant; the CEO may step in) → 3) الرئيس التنفيذي.
+   Exactly these three sign the printed estimate. The operations manager is not part of the estimate chain. */
 const INVOICE_STAGES = [
-  { key:'accounting', label:'الحسابات',        done:(i)=>!!i.accounting_confirmed,  ready:()=>true,                       roles:['accountant','ceo'],       btn:'أكّد الحسابات' },
-  { key:'supervisor', label:'مسؤول العمليات',   done:(i)=>!!i.supervisor_approved_at, ready:(i)=>!!i.accounting_confirmed,  roles:['admin_supervisor','ceo'], btn:'اعتمد' },
-  { key:'ceo',        label:'الرئيس التنفيذي',  done:(i)=>!!i.ceo_approved_at,        ready:(i)=>!!i.supervisor_approved_at, roles:['ceo'],                    btn:'اعتمد نهائياً' },
+  { key:'admin',      label:'الإدارة',          done:(i)=>!!i.admin_approved_at,      ready:()=>true,                      roles:['admin','ceo'],      btn:'اعتمد (الإدارة)' },
+  { key:'accounting', label:'الحسابات',        done:(i)=>!!i.accounting_confirmed,  ready:(i)=>!!i.admin_approved_at,    roles:['accountant','ceo'], btn:'أكّد الحسابات' },
+  { key:'ceo',        label:'الرئيس التنفيذي',  done:(i)=>!!i.ceo_approved_at,        ready:(i)=>!!i.accounting_confirmed, roles:['ceo'],              btn:'اعتمد نهائياً' },
 ];
 const isInvoiceFullyApproved = (i) => INVOICE_STAGES.every(st => st.done(i));
 const invoiceNextStage = (i) => INVOICE_STAGES.find(st => !st.done(i)) || null;                 // the stage waiting now
 const invoiceNeedsMe = (i, user) => { const st = invoiceNextStage(i); return !!(st && user && user.role === st.roles[0]); };   // my own stage (the CEO only for the final one)
 const invoiceCanAct = (i, user, key) => { const st = INVOICE_STAGES.find(x => x.key === key); return !!(st && user && !st.done(i) && st.ready(i) && st.roles.includes(user.role)); };
-const invoiceStageBy = (i, key) => key === 'accounting' ? [i.accounting_confirmed_by, i.accounting_confirmed_at] : key === 'supervisor' ? [i.supervisor_approved_by, i.supervisor_approved_at] : [i.ceo_approved_by, i.ceo_approved_at];
+const invoiceStageBy = (i, key) => key === 'admin' ? [i.admin_approved_by, i.admin_approved_at] : key === 'accounting' ? [i.accounting_confirmed_by, i.accounting_confirmed_at] : [i.ceo_approved_by, i.ceo_approved_at];
 /* Does THIS user have to act on the task (review it)? */
 const needsReviewBy = (t, user) => {
   if (!user) return false;
@@ -1078,7 +1079,7 @@ const LoginPage = ({ onLogin, onReconfig }) => {
             <p className="text-white/80 leading-relaxed">منصة احترافية لإدارة عمليات الصيانة، التشطيب، المخزون، والمقايسات.</p>
             <div className="mt-6"><span className="live-indicator"><span className="live-dot"></span> متصل بقاعدة البيانات</span></div>
           </div>
-          <div className="text-white/60 text-sm">© 2026 Home Vacation • الإصدار 8.0</div>
+          <div className="text-white/60 text-sm">© 2026 Home Vacation • الإصدار 8.1</div>
         </div>
         <div className="p-8 lg:p-12 flex flex-col justify-center">
           <div className="lg:hidden mb-8"><HVLogo size="md"/></div>
@@ -3115,7 +3116,7 @@ const InvoiceFormModal = ({ invoice, properties, allInvoices, contacts, onSaveCo
   const finalTotal = subtotal - discount;
   
   // For final version: only allow linking to FULLY APPROVED preliminary invoices
-  // fully approved = the three stages of INVOICE_STAGES (الحسابات ← مسؤول العمليات ← الرئيس التنفيذي)
+  // fully approved = the three stages of INVOICE_STAGES (الإدارة ← الحسابات ← الرئيس التنفيذي)
   const preliminaryParents = allInvoices.filter(i => i.invoice_version === 'preliminary' && isInvoiceFullyApproved(i) && (!form.property_id || i.property_id === parseInt(form.property_id)));
   
   const handleSave = async () => {
@@ -3275,8 +3276,8 @@ const InvoiceViewModal = ({ invoice, parent, properties, currentUser, onClose, o
     if (!invoiceCanAct(invoice, currentUser, key)) return;
     const now = new Date().toISOString();
     const stage = INVOICE_STAGES.find(st => st.key === key);
-    const updates = key === 'accounting' ? { accounting_confirmed: true, accounting_confirmed_at: now, accounting_confirmed_by: currentUser.name }
-      : key === 'supervisor' ? { supervisor_approved_at: now, supervisor_approved_by: currentUser.name }
+    const updates = key === 'admin' ? { admin_approved_at: now, admin_approved_by: currentUser.name }
+      : key === 'accounting' ? { accounting_confirmed: true, accounting_confirmed_at: now, accounting_confirmed_by: currentUser.name }
       : { ceo_approved_at: now, ceo_approved_by: currentUser.name };
     updates.audit_trail = [...(invoice.audit_trail||[]), {action:`اعتماد ${stage.label}`, by:currentUser.name, timestamp:now}];
     await onApprove(invoice.id, updates);
@@ -3300,7 +3301,7 @@ const InvoiceViewModal = ({ invoice, parent, properties, currentUser, onClose, o
             <h3 className="font-display font-bold text-lg" style={{color:'var(--hv-teal-deep)'}}>مسار الاعتماد</h3>
             {fullyApproved && <span className="badge badge-done"><Icon name="check" size={12}/>معتمد بالكامل</span>}
           </div>
-          <div className="text-xs mb-3" style={{color:'var(--hv-muted)'}}>قدّمها: <strong style={{color:'var(--hv-teal-deep)'}}>{invoice.admin_approved_by || invoice.created_by || '—'}</strong>{(invoice.admin_approved_at || invoice.created_at) ? ' • ' + formatDateShort(invoice.admin_approved_at || invoice.created_at) : ''}</div>
+          <div className="text-xs mb-3" style={{color:'var(--hv-muted)'}}>قدّمها: <strong style={{color:'var(--hv-teal-deep)'}}>{invoice.created_by || '—'}</strong>{invoice.created_at ? ' • ' + formatDateShort(invoice.created_at) : ''}</div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             {INVOICE_STAGES.map((st, idx) => { const done = st.done(invoice), ready = st.ready(invoice), can = invoiceCanAct(invoice, currentUser, st.key); const [by, at] = invoiceStageBy(invoice, st.key); return (
               <div key={st.key} data-tour={st.key==='ceo'?'gate-ceo':undefined} className="p-3 rounded-xl border-2" style={{borderColor:done?'var(--hv-success)':can?'var(--hv-gold)':'var(--hv-line)', background:done?'rgba(46,125,91,0.06)':'#fff', opacity:(!ready&&!done)?0.5:1}}>
@@ -3367,18 +3368,20 @@ const InvoiceViewModal = ({ invoice, parent, properties, currentUser, onClose, o
           {fullyApproved && (
             <div className="mt-6 p-4 rounded-xl border print-avoid-break" style={{borderColor:'var(--hv-line)',background:'#fafafa'}}>
               <div className="text-xs font-bold mb-2" style={{color:'var(--hv-success)'}}>الاعتمادات:</div>
-              <div className="grid grid-cols-4 gap-2 text-xs">
-                <div><strong>قدّمها:</strong> {invoice.admin_approved_by || invoice.created_by}</div>
-                <div><strong>الحسابات:</strong> {invoice.accounting_confirmed_by || '✓ تم'}</div>
-                <div><strong>مسؤول العمليات:</strong> {invoice.supervisor_approved_by}</div>
-                <div><strong>الرئيس التنفيذي:</strong> {invoice.ceo_approved_by}</div>
+              <div className="grid grid-cols-3 gap-2 text-xs">
+                {INVOICE_STAGES.map(st => { const [by, at] = invoiceStageBy(invoice, st.key); return <div key={st.key}><strong>{st.label}:</strong> {by || '✓ تم'}{at ? ' • ' + formatDateShort(at) : ''}</div>; })}
               </div>
             </div>
           )}
           
-          <div className="mt-12 grid grid-cols-2 gap-8 print-avoid-break">
-            <div className="text-center"><div className="border-t-2 pt-2" style={{borderColor:'#000'}}>توقيع العميل</div></div>
-            <div className="text-center"><div className="border-t-2 pt-2" style={{borderColor:'#000'}}>توقيع المسؤول</div></div>
+          {/* الإصدار 8.1: the three who sign = the three who approve (الإدارة / الحسابات / الرئيس التنفيذي) */}
+          <div className="mt-12 grid grid-cols-3 gap-6 print-avoid-break">
+            {INVOICE_STAGES.map(st => { const [by, at] = invoiceStageBy(invoice, st.key); return (
+              <div key={st.key} className="text-center">
+                <div className="h-5 text-xs" style={{color:'var(--hv-teal-deep)'}}>{st.done(invoice) ? (by || '') : ''}</div>
+                <div className="border-t-2 pt-2 font-bold" style={{borderColor:'#000'}}>توقيع {st.label}</div>
+                <div className="text-[10px]" style={{color:'var(--hv-muted)'}}>{st.done(invoice) && at ? formatDateShort(at) : ' '}</div>
+              </div>); })}
           </div>
         </div>
       </div>
@@ -4741,8 +4744,8 @@ const HV_TOUR_STEPS = [
     en:[`Preliminary or final`, `Always start with a preliminary estimate. A final estimate can only be created linked to a preliminary one for the same unit that has all three approvals. Management can edit estimates; only the CEO can delete them.`],
     ar:[`مبدئية أم نهائية`, `ابدأ دائماً بمقايسة مبدئية. المقايسة النهائية لا تُنشأ إلا مرتبطة بمقايسة مبدئية لنفس الوحدة ومعتمدة من المراحل الثلاث. التعديل للإدارة، والحذف للرئيس التنفيذي فقط.`] },
   { c:'inv', page:'invoices', target:'inv-gates', action:'open-invoice',
-    en:[`The three approvals`, `Creating the estimate is the submission ("submitted by" is shown above the stages). Then, in order: 1) Accounting — the accountant confirms (the CEO may step in) → 2) Operations manager (or CEO) → 3) CEO final approval. The accountant's button is there from the first moment; the other two appear only once the previous stage is done. Each person finds the estimates waiting for them in My Day and in Alerts.`],
-    ar:[`مسار الاعتماد الثلاثي`, `إنشاء المقايسة هو تقديمها (يظهر «قدّمها» فوق المراحل). ثم بالترتيب: 1) الحسابات — يؤكدها المحاسب (ويستطيع الرئيس التنفيذي ذلك عند الحاجة) ← 2) مسؤول العمليات (أو الرئيس التنفيذي) ← 3) الاعتماد النهائي من الرئيس التنفيذي. زر المحاسب موجود من اللحظة الأولى، والزران الآخران يظهران بعد اكتمال المرحلة السابقة. كل شخص يجد المقايسات التي تنتظره في «يومي» و«التنبيهات».`] },
+    en:[`The three approvals`, `Exactly three people approve and sign every estimate, in order: 1) Management (الإدارة) — the admin approves (an estimate the admin or the CEO creates carries this approval at once) → 2) Accounting — the accountant confirms (the CEO may step in) → 3) CEO final approval. Each button appears only once the previous stage is done. The printout carries the same three signature lines with the names and dates. Each person finds the estimates waiting for them in My Day and in Alerts.`],
+    ar:[`مسار الاعتماد الثلاثي`, `ثلاثة فقط يعتمدون ويوقعون كل مقايسة، بالترتيب: 1) الإدارة — يعتمدها المدير (والمقايسة التي ينشئها المدير أو الرئيس التنفيذي تحمل هذا الاعتماد فوراً) ← 2) الحسابات — يؤكدها المحاسب (ويستطيع الرئيس التنفيذي ذلك عند الحاجة) ← 3) الاعتماد النهائي من الرئيس التنفيذي. كل زر يظهر بعد اكتمال المرحلة السابقة. وتُطبع المقايسة بخطوط التوقيع الثلاثة نفسها مع الأسماء والتواريخ. كل شخص يجد المقايسات التي تنتظره في «يومي» و«التنبيهات».`] },
   { c:'inv', page:'invoices', target:'gate-ceo', action:'open-invoice',
     en:[`Fully approved, print`, `After the CEO's approval the estimate is "Fully approved" and the approvals are printed on it; a preliminary one can now get its final estimate. "Print" gives an A4 estimate with the logo and signature lines.`],
     ar:[`اعتماد كامل وطباعة`, `بعد اعتماد الرئيس التنفيذي تصبح المقايسة «معتمدة بالكامل» وتُطبع الاعتمادات عليها، وإذا كانت مبدئية يمكن الآن إنشاء النهائية المرتبطة بها. زر «طباعة» يخرجها على ورق A4 بالشعار وخانات التوقيع.`] },
@@ -5022,7 +5025,7 @@ const App = () => {
       if (error) { showToast('فشل: '+error.message, 'error'); return false; }
       if (row) setData(prev => ({...prev, invoices: prev.invoices.map(x=>x.id===id?row:x)}));
     } else {
-      if (!payload.admin_approved_at) { payload.admin_approved_at = new Date().toISOString(); payload.admin_approved_by = currentUser?.name || payload.created_by || null; }   // creating = submitting (no gate)
+      if (!payload.admin_approved_at && ['admin','ceo'].includes(currentUser?.role)) { payload.admin_approved_at = new Date().toISOString(); payload.admin_approved_by = currentUser?.name || payload.created_by || null; }   // الإصدار 8.1: the admin's own estimate carries his approval; anyone else's waits for الإدارة
       const { data: row, error } = await supabaseClient.from('hv_invoices').insert(payload).select().single();
       if (error) { showToast('فشل: '+error.message, 'error'); return false; }
       if (row) setData(prev => ({...prev, invoices: [row, ...prev.invoices]}));
