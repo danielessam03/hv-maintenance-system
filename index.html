@@ -108,10 +108,16 @@
   .day-chip.active{border-color:var(--hv-teal-deep);background:var(--hv-teal-deep);color:#fff}
   .day-chip.today:not(.active){border-color:var(--hv-gold);background:rgba(212,168,90,0.08)}
   /* Print styles - much improved */
+  #hv-print-root { display: none; }
   @media print {
     body * { visibility: hidden; }
     .printable, .printable * { visibility: visible; }
     .printable { position: absolute; left: 0; top: 0; width: 100%; padding: 0 !important; }
+    /* الإصدار 8.2: while hvPrintSection() prints, only its copy exists on the page — the app (and its fixed modal,
+       which Chrome repeated on every page) is taken out of the layout, so the printout is exactly one copy */
+    body.hv-printing > *:not(#hv-print-root) { display: none !important; }
+    body.hv-printing #hv-print-root { display: block; position: static; width: 100%; }
+    #hv-print-root, #hv-print-root * { visibility: visible; }
     .no-print { display: none !important; }
     @page { size: A4; margin: 1.5cm; }
     .print-page-break { page-break-before: always; }
@@ -458,6 +464,19 @@ const INVOICE_STAGES = [
   { key:'ceo',        label:'الرئيس التنفيذي',  done:(i)=>!!i.ceo_approved_at,        ready:(i)=>!!i.accounting_confirmed, roles:['ceo'],              btn:'اعتمد نهائياً' },
 ];
 const isInvoiceFullyApproved = (i) => INVOICE_STAGES.every(st => st.done(i));
+/* Print ONE section (الإصدار 8.2): a copy of the section is placed on the page by itself and the app is hidden while the
+   browser prints — a section inside a fixed modal used to come out once per page. afterprint (or a timer) cleans up. */
+function hvPrintSection(selector) {
+  const src = document.querySelector(selector || '.printable');
+  if (!src) { window.print(); return; }
+  const old = document.getElementById('hv-print-root'); if (old) old.remove();
+  const box = document.createElement('div'); box.id = 'hv-print-root'; box.innerHTML = src.innerHTML;
+  document.body.appendChild(box); document.body.classList.add('hv-printing');
+  let done = false;
+  const finish = () => { if (done) return; done = true; box.remove(); document.body.classList.remove('hv-printing'); window.removeEventListener('afterprint', finish); };
+  window.addEventListener('afterprint', finish);
+  setTimeout(() => { window.print(); setTimeout(finish, 3000); }, 50);
+}
 const invoiceNextStage = (i) => INVOICE_STAGES.find(st => !st.done(i)) || null;                 // the stage waiting now
 const invoiceNeedsMe = (i, user) => { const st = invoiceNextStage(i); return !!(st && user && user.role === st.roles[0]); };   // my own stage (the CEO only for the final one)
 const invoiceCanAct = (i, user, key) => { const st = INVOICE_STAGES.find(x => x.key === key); return !!(st && user && !st.done(i) && st.ready(i) && st.roles.includes(user.role)); };
@@ -1079,7 +1098,7 @@ const LoginPage = ({ onLogin, onReconfig }) => {
             <p className="text-white/80 leading-relaxed">منصة احترافية لإدارة عمليات الصيانة، التشطيب، المخزون، والمقايسات.</p>
             <div className="mt-6"><span className="live-indicator"><span className="live-dot"></span> متصل بقاعدة البيانات</span></div>
           </div>
-          <div className="text-white/60 text-sm">© 2026 Home Vacation • الإصدار 8.1</div>
+          <div className="text-white/60 text-sm">© 2026 Home Vacation • الإصدار 8.2</div>
         </div>
         <div className="p-8 lg:p-12 flex flex-col justify-center">
           <div className="lg:hidden mb-8"><HVLogo size="md"/></div>
@@ -3269,7 +3288,7 @@ const InvoiceFormModal = ({ invoice, properties, allInvoices, contacts, onSaveCo
 
 const InvoiceViewModal = ({ invoice, parent, properties, currentUser, onClose, onCompare, onApprove }) => {
   const property = properties.find(p=>p.id===invoice.property_id);
-  const handlePrint = () => window.print();
+  const handlePrint = () => hvPrintSection('.printable');
   
   const fullyApproved = isInvoiceFullyApproved(invoice);
   const handleApprove = async (key) => {
@@ -3885,7 +3904,7 @@ const ReportsPage = ({ data, currentUser }) => {
     return tasks;
   }, [data.tasks, period, reportType, customFrom, customTo, useCustom]);
   
-  const handlePrint = () => window.print();
+  const handlePrint = () => hvPrintSection('.printable');
   const todayISO = new Date().toISOString().split('T')[0];
   const rangeLabel = useCustom
     ? `من ${formatDMY(customFrom || data.tasks.reduce((min,t)=>{const d=getTaskStartDate(t);return (!min||d<min)?d:min;}, null) || todayISO)} إلى ${formatDMY(customTo || todayISO)}`
@@ -4218,7 +4237,7 @@ const MeetingViewModal = ({ meeting, allUsers, currentUser, onClose, onUpdate, s
     if (ok) { setNewNote(''); showToast('تمت إضافة الملاحظة'); }
   };
   
-  const handlePrint = () => window.print();
+  const handlePrint = () => hvPrintSection('.printable');
   
   return (
     <div className="modal-backdrop" onClick={onClose}>
